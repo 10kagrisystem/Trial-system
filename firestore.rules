@@ -237,6 +237,29 @@ service cloud.firestore {
              (data.status != 'Damaged' || (!data.flaggedToInventory && !data.fastActionNeeded));
     }
 
+    function isValidDailyLog(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             isValidDateStr(data.date) &&
+             data.totalClosingStockKg is number && data.totalClosingStockKg >= 0 && data.totalClosingStockKg <= 50000000 &&
+             data.totalClosingBags is number && data.totalClosingBags >= 0 && data.totalClosingBags <= 5000000 &&
+             data.totalProducedDayKg is number && data.totalProducedDayKg >= 0 && data.totalProducedDayKg <= 50000000 &&
+             data.totalProducedDayBags is int && data.totalProducedDayBags >= 0 && data.totalProducedDayBags <= 5000000 &&
+             data.totalDispatchedDayKg is number && data.totalDispatchedDayKg >= 0 && data.totalDispatchedDayKg <= 50000000 &&
+             data.totalDispatchedDayBags is int && data.totalDispatchedDayBags >= 0 && data.totalDispatchedDayBags <= 5000000 &&
+             data.totalOpenOrdersSnapshotKg is number && data.totalOpenOrdersSnapshotKg >= 0 && data.totalOpenOrdersSnapshotKg <= 50000000 &&
+             data.ordersCount is int && data.ordersCount >= 0 && data.ordersCount <= 100000 &&
+             data.ordersPlacedCount is int && data.ordersPlacedCount >= 0 && data.ordersPlacedCount <= 100000 &&
+             data.ordersDueCount is int && data.ordersDueCount >= 0 && data.ordersDueCount <= 100000 &&
+             data.skusCount is int && data.skusCount >= 0 && data.skusCount <= 10000 &&
+             data.skusEditedCount is int && data.skusEditedCount >= 0 && data.skusEditedCount <= 10000 &&
+             data.snapshotHash is string && data.snapshotHash.size() >= 1 && data.snapshotHash.size() <= 128 &&
+             data.saveMode in ['Auto', 'Manual'] &&
+             data.savedByEmail is string && data.savedByEmail.size() <= 160 &&
+             data.savedTimeLabel is string && data.savedTimeLabel.size() <= 32 &&
+             data.skuRows is list && data.skuRows.size() <= 200 &&
+             data.orderRows is list && data.orderRows.size() <= 200;
+    }
+
     function isValidWorkspaceInvite(data) {
       return data.workspaceOwnerId is string && data.workspaceOwnerId.size() >= 1 && data.workspaceOwnerId.size() <= 128 &&
              data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120 &&
@@ -589,6 +612,27 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['sourceDispatchId', 'drReference', 'customer', 'productName', 'section', 'returnedDate', 'returnedBags', 'bagWeightKg', 'returnedWeightKg', 'reprocessedBags', 'reprocessedWeightKg', 'returnReason', 'status', 'fastActionNeeded', 'flaggedToInventory', 'reprocessedDate', 'actionNotes', 'updatedAt']);
+    }
+
+    match /users/{userId}/daily_logs/{logDate} {
+      allow list: if canReadWorkspace(userId);
+      allow get: if canReadWorkspace(userId) && isValidDateStr(logDate);
+      allow delete: if isWorkspaceAdmin(userId) && isValidDateStr(logDate);
+      allow create: if canWriteOperations(userId) && isValidDateStr(logDate) &&
+                       incoming().userId == userId &&
+                       incoming().date == logDate &&
+                       incoming().keys().hasAll(['userId', 'date', 'totalClosingStockKg', 'totalClosingBags', 'totalProducedDayKg', 'totalProducedDayBags', 'totalDispatchedDayKg', 'totalDispatchedDayBags', 'totalOpenOrdersSnapshotKg', 'ordersCount', 'ordersPlacedCount', 'ordersDueCount', 'skusCount', 'skusEditedCount', 'snapshotHash', 'saveMode', 'savedByEmail', 'savedTimeLabel', 'skuRows', 'orderRows', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'date', 'totalClosingStockKg', 'totalClosingBags', 'totalProducedDayKg', 'totalProducedDayBags', 'totalDispatchedDayKg', 'totalDispatchedDayBags', 'totalOpenOrdersSnapshotKg', 'ordersCount', 'ordersPlacedCount', 'ordersDueCount', 'skusCount', 'skusEditedCount', 'snapshotHash', 'saveMode', 'savedByEmail', 'savedTimeLabel', 'skuRows', 'orderRows', 'createdAt', 'updatedAt']) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidDailyLog(incoming());
+      allow update: if canWriteOperations(userId) && isValidDateStr(logDate) &&
+                       isValidDailyLog(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().date == existing().date &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['totalClosingStockKg', 'totalClosingBags', 'totalProducedDayKg', 'totalProducedDayBags', 'totalDispatchedDayKg', 'totalDispatchedDayBags', 'totalOpenOrdersSnapshotKg', 'ordersCount', 'ordersPlacedCount', 'ordersDueCount', 'skusCount', 'skusEditedCount', 'snapshotHash', 'saveMode', 'savedByEmail', 'savedTimeLabel', 'skuRows', 'orderRows', 'updatedAt']);
     }
   }
 }

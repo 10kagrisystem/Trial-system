@@ -1,4 +1,6 @@
 import {
+  FIRESTORE_DATABASE_ID,
+  FIRESTORE_PROJECT_ID,
   PLANT_SECTIONS,
   REPORT_SECTION_OPTIONS,
   WORKSPACE_ROLE_OPTIONS,
@@ -549,7 +551,8 @@ export function renderRecoveryTab(state, activeRole) {
       skus: state.skus,
       batches: state.batches,
       dispatches: state.dispatches,
-      orders: state.orders
+      orders: state.orders,
+      savedDailyLogs: state.savedDailyLogs
     });
     const activeDay = state.selectedDailyLogDate && logs.some((l) => l.date === state.selectedDailyLogDate)
       ? state.selectedDailyLogDate
@@ -561,6 +564,7 @@ export function renderRecoveryTab(state, activeRole) {
         <div class="section-head" style="margin-bottom:0;">
           <h3>Daily Plant Stock &amp; Movement Log</h3>
           <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <button class="btn btn-sm" data-goto-tab="daily_log">Open Full Auto Daily Log</button>
             <div class="sim-group">
               <label>Date:</label>
               <select id="daily-log-date-select">
@@ -1375,21 +1379,537 @@ export function renderReportsTab(state, summaries, activeRole) {
   `;
 }
 
-export function renderTeamTab(state, activeRole, { isLocal, currentUrl, portalUrl }) {
+export function renderDailyLogTab(state, activeRole) {
+  const todayStr = todayIsoDate();
+  const mergedArchive = [...(state.savedDailyLogs || [])];
+  for (const localRow of state.localDailyLogs || []) {
+    if (localRow?.date && !mergedArchive.some((c) => c.date === localRow.date)) {
+      mergedArchive.push(localRow);
+    }
+  }
+  mergedArchive.sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+
+  const logs = computeDailyLogs({
+    skus: state.skus,
+    batches: state.batches,
+    dispatches: state.dispatches,
+    orders: state.orders,
+    savedDailyLogs: mergedArchive,
+    todayIso: todayStr
+  });
+
+  const activeDay = state.selectedDailyLogDate && /^\d{4}-\d{2}-\d{2}$/.test(state.selectedDailyLogDate)
+    ? state.selectedDailyLogDate
+    : logs[0]?.date || todayStr;
+  let dayLog = logs.find((l) => l.date === activeDay);
+  if (!dayLog) {
+    dayLog = computeDailyLogs({
+      skus: state.skus,
+      batches: state.batches,
+      dispatches: state.dispatches,
+      orders: state.orders,
+      savedDailyLogs: [{ date: activeDay }],
+      todayIso: todayStr
+    }).find((l) => l.date === activeDay) || logs[0];
+  }
+
+  const sectionFilter = state.dailySectionFilter || "ALL";
+  const activityOnly = Boolean(state.dailyActivityOnly);
+  const viewMode = state.dailyLogViewMode || "all";
+  const q = String(state.searchText || "").trim().toLowerCase();
+  const secByProdLower = new Map(
+    state.skus.map((s) => [String(s.productName || "").trim().toLowerCase(), s.section])
+  );
+
+  const filteredSkuRows = (dayLog?.skuRows || []).filter((r) => {
+    const matchesSec = sectionFilter === "ALL" || r.sku.section === sectionFilter;
+    const matchesQ =
+      !q ||
+      String(r.sku.productName || "").toLowerCase().includes(q) ||
+      String(r.sku.section || "").toLowerCase().includes(q);
+    const hasActivity = r.editedOnDay || r.producedDayKg > 0 || r.dispatchedDayKg > 0 || r.returnedDayKg > 0;
+    return matchesSec && matchesQ && (!activityOnly || hasActivity);
+  });
+
+  const filteredOrderRows = (dayLog?.orderRows || []).filter((r) => {
+    const sec = secByProdLower.get(String(r.order.productName || "").trim().toLowerCase());
+    const matchesSec = sectionFilter === "ALL" || !sec || sec === sectionFilter;
+    const matchesQ =
+      !q ||
+      String(r.order.customer || "").toLowerCase().includes(q) ||
+      String(r.order.orderCode || "").toLowerCase().includes(q) ||
+      String(r.order.productName || "").toLowerCase().includes(q);
+    const hasMovement = r.editedOnDay || r.placedOnDay || r.dispatchedOnDayKg > 0;
+    return matchesSec && matchesQ && (!activityOnly || hasMovement);
+  });
+
+  const cloudRecord = (state.savedDailyLogs || []).find((d) => d.date === activeDay);
+  const localRecord = (state.localDailyLogs || []).find((d) => d.date === activeDay);
+  const activeSavedRecord = cloudRecord || localRecord;
+  const syncSt = state.dailyAutoSaveStatus || {};
+  const isSaving = Boolean(syncSt.saving);
+  const autoSaveBannerClass = syncSt.error ? "banner banner-critical" : "banner";
+
+  const autoSaveSummaryText = isSaving
+    ? "Auto-saving daily record snapshot to Firestore & local cache..."
+    : syncSt.error
+    ? `Auto-save warning: ${syncSt.error} (cached locally on this browser)`
+    : activeSavedRecord
+    ? `Saved ${activeSavedRecord.saveMode || "Auto"} on ${activeSavedRecord.date} at ${activeSavedRecord.savedTimeLabel || "just now"}${cloudRecord ? " • Cloud Firestore + Local Synced" : " • Local Cache Saved"}`
+    : activeRole.canWriteOperations
+    ? "Monitoring live operations — daily snapshot saves automatically whenever inventory, batches, dispatches, or orders change."
+    : "Viewing archived & live daily records (Read-Only role; Operator/Admin updates auto-sync to Firestore).";
+
+  const showOrdersBlock = viewMode === "all" || viewMode === "orders";
+  const showInventoryBlock = viewMode === "all" || viewMode === "inventory";
+
+  return `
+    <div class="${autoSaveBannerClass}" style="margin-bottom:14px;">
+      <div>
+        <strong>Auto-Saving Daily Records (${mergedArchive.length} dates archived)</strong>
+        <div style="font-size:12px; color:#36453e;">${escapeHtml(autoSaveSummaryText)}</div>
+      </div>
+      <div class="action-cell no-print">
+        ${
+          activeRole.canWriteOperations
+            ? `<button id="daily-save-snapshot-btn" class="btn btn-primary btn-sm" ${isSaving ? "disabled" : ""}>${isSaving ? "Saving..." : "Save Snapshot Now"}</button>`
+            : ""
+        }
+        <button id="daily-send-messenger-btn" class="btn btn-messenger btn-sm">Send Log to Messenger</button>
+        <button id="daily-send-email-btn" class="btn btn-email btn-sm">Email Log</button>
+        <button id="daily-export-csv-btn" class="btn btn-sm">CSV</button>
+        <button id="daily-export-xls-btn" class="btn btn-sm">Excel</button>
+        <button id="daily-print-pdf-btn" class="btn btn-sm">Print / PDF</button>
+      </div>
+    </div>
+
+    <div class="card" style="display:grid; gap:12px;">
+      <div class="section-head" style="margin-bottom:0;">
+        <div>
+          <h3>Auto Daily Log • ${escapeHtml(activeDay)}${dayLog?.isToday ? ' <span class="pill pill-healthy">TODAY</span>' : ""}</h3>
+          <div style="font-size:12px; color:var(--muted);">Automatically captures daily inventory balances, production, dispatches, edits &amp; customer orders</div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <input id="tab-search" class="search-input" placeholder="Search SKU, customer, PO..." value="${escapeHtml(state.searchText)}" />
+        </div>
+      </div>
+
+      <div class="sim-bar no-print">
+        <div class="sim-group">
+          <label>Recorded Date:</label>
+          <select id="daily-log-date-select">
+            ${logs.map((l) => `<option value="${l.date}" ${l.date === activeDay ? "selected" : ""}>${l.date}${l.isToday ? " (Today)" : ""}</option>`).join("")}
+          </select>
+        </div>
+        <div class="sim-group">
+          <label>Jump to Date:</label>
+          <input id="daily-log-date-picker" type="date" value="${escapeHtml(activeDay)}" />
+        </div>
+        <button id="daily-today-btn" class="btn btn-sm">Today (${escapeHtml(todayStr)})</button>
+        <button type="button" id="daily-activity-only-toggle" class="chip ${activityOnly ? "active" : ""}">
+          Edits &amp; Activity Only (${dayLog ? dayLog.skusEditedCount + dayLog.ordersEditedCount : 0})
+        </button>
+      </div>
+
+      <div class="chip-row no-print">
+        <span style="font-size:12px; font-weight:700; color:var(--muted);">Plant Section:</span>
+        <button type="button" class="chip ${sectionFilter === "ALL" ? "active" : ""}" data-daily-section="ALL">All Sections</button>
+        ${PLANT_SECTIONS.map((s) => `<button type="button" class="chip ${sectionFilter === s ? "active" : ""}" data-daily-section="${s}">${s}</button>`).join("")}
+        <span style="margin-left:auto; display:inline-flex; gap:6px;">
+          ${["all", "inventory", "orders"]
+            .map(
+              (m) =>
+                `<button type="button" class="chip ${viewMode === m ? "active" : ""}" data-daily-view="${m}">${m === "all" ? "All Sections" : m === "inventory" ? "Inventory Only" : "Orders Only"}</button>`
+            )
+            .join("")}
+        </span>
+      </div>
+
+      ${
+        dayLog
+          ? `<div class="kpi-grid">
+              <div class="card kpi-card"><div class="kpi-label">Closing Stock (${escapeHtml(dayLog.date)})</div><div class="kpi-value">${formatNum(dayLog.totalClosingStockKg, 0)} kg</div><div class="kpi-sub">${formatNum(dayLog.totalClosingBags, 1)} bags across ${dayLog.skuRows.length} SKUs</div></div>
+              <div class="card kpi-card"><div class="kpi-label">Produced That Day</div><div class="kpi-value">${formatNum(dayLog.totalProducedDayKg, 0)} kg</div><div class="kpi-sub">${dayLog.totalProducedDayBags} bags milled</div></div>
+              <div class="card kpi-card"><div class="kpi-label">Dispatched That Day</div><div class="kpi-value">${formatNum(dayLog.totalDispatchedDayKg, 0)} kg</div><div class="kpi-sub">${dayLog.totalDispatchedDayBags} bags delivered</div></div>
+              <div class="card kpi-card"><div class="kpi-label">Orders Logged / Active</div><div class="kpi-value">${dayLog.orderRows.length}</div><div class="kpi-sub">${dayLog.ordersPlacedCount} placed • ${dayLog.ordersDueCount} due • ${formatNum(dayLog.totalOpenOrdersSnapshotKg, 0)} kg open</div></div>
+            </div>`
+          : ""
+      }
+    </div>
+
+    ${
+      showOrdersBlock
+        ? `<div class="card" style="display:grid; gap:10px;">
+            <div class="section-head" style="margin-bottom:0;">
+              <h3>Orders Log • ${escapeHtml(activeDay)} (${filteredOrderRows.length})</h3>
+              <button class="btn btn-sm" data-goto-tab="orders">Manage Orders</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Order</th><th>Customer</th><th>Product</th><th>Order / Due</th><th>Dispatched Day</th><th>Day Flags</th><th>Status</th></tr></thead>
+                <tbody>
+                  ${
+                    filteredOrderRows.length
+                      ? filteredOrderRows
+                          .map((r) => {
+                            const o = r.order;
+                            const flags = [];
+                            if (r.placedOnDay) flags.push("Placed");
+                            if (r.dueOnDay) flags.push("Due");
+                            if (r.editedOnDay) flags.push(`Edited ${r.editedTimeLabel || ""}`.trim());
+                            return `<tr>
+                              <td><strong>${escapeHtml(o.orderCode)}</strong>${o.rushOrder ? ' <span class="pill pill-critical">RUSH</span>' : o.priority ? ' <span class="pill pill-warn">PRIORITY</span>' : ""}</td>
+                              <td>${escapeHtml(o.customer)}</td>
+                              <td>${escapeHtml(o.productName)} (${o.orderedBags} b)</td>
+                              <td>${escapeHtml(o.orderDate || "—")} → ${escapeHtml(o.dueDate || "—")}</td>
+                              <td>${r.dispatchedOnDayKg > 0 ? `${r.dispatchedOnDayBags} b (${formatNum(r.dispatchedOnDayKg, 0)} kg)` : "—"}</td>
+                              <td>${flags.length ? flags.map((f) => `<span class="pill pill-neutral">${escapeHtml(f)}</span>`).join(" ") : "—"}</td>
+                              <td>${statusPill(o.status)}</td>
+                            </tr>`;
+                          })
+                          .join("")
+                      : `<tr><td colspan="7" class="empty-state">No customer orders placed, due, edited, or dispatched on ${escapeHtml(activeDay)}.</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>`
+        : ""
+    }
+
+    ${
+      showInventoryBlock
+        ? `<div class="card" style="display:grid; gap:10px;">
+            <div class="section-head" style="margin-bottom:0;">
+              <h3>Daily Inventory &amp; Movement Balance (${filteredSkuRows.length})</h3>
+              <span class="pill pill-neutral">${dayLog?.skusEditedCount || 0} SKUs updated on ${escapeHtml(activeDay)}</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Product &amp; Section</th><th>Produced</th><th>Dispatched</th><th>Returned</th><th>Closing Balance</th><th>Open Orders</th><th>Quick Action</th></tr></thead>
+                <tbody>
+                  ${
+                    filteredSkuRows.length
+                      ? filteredSkuRows
+                          .map(
+                            (r) => `<tr>
+                              <td>
+                                <strong>${escapeHtml(r.sku.productName)}</strong>
+                                ${r.editedOnDay ? `<span class="pill pill-healthy">Edited ${escapeHtml(r.editedTimeLabel || "")}</span>` : ""}
+                                <div style="font-size:11px;color:var(--muted)">${escapeHtml(r.sku.section)}</div>
+                              </td>
+                              <td>${r.producedDayBags > 0 ? `${r.producedDayBags} b (${formatNum(r.producedDayKg, 0)} kg)` : "—"}</td>
+                              <td>${r.dispatchedDayBags > 0 ? `${r.dispatchedDayBags} b (${formatNum(r.dispatchedDayKg, 0)} kg)` : "—"}</td>
+                              <td>${r.returnedDayKg > 0 ? `${formatNum(r.returnedDayKg, 0)} kg` : "—"}</td>
+                              <td><strong>${formatNum(r.closingBags, 1)} b</strong> (${formatNum(r.closingStockKg, 0)} kg)</td>
+                              <td>${formatNum(r.openOrdersSnapshotKg, 0)} kg</td>
+                              <td>
+                                ${
+                                  activeRole.canWriteOperations
+                                    ? `<button class="btn btn-sm" data-daily-dispatch-sku="${escapeHtml(r.sku.id || r.sku.productName)}">+ Dispatch</button>`
+                                    : "—"
+                                }
+                              </td>
+                            </tr>`
+                          )
+                          .join("")
+                      : `<tr><td colspan="7" class="empty-state">No SKU rows match the current filter on ${escapeHtml(activeDay)}.</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>`
+        : ""
+    }
+
+    <div class="card" style="display:grid; gap:10px;">
+      <div class="section-head" style="margin-bottom:0;">
+        <h3>Saved Daily Record Archive (${mergedArchive.length})</h3>
+        <span style="font-size:12px; color:var(--muted);">Stored automatically in Firestore <code>daily_logs</code> &amp; browser storage</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Date</th><th>Closing Stock</th><th>Produced</th><th>Dispatched</th><th>Open Orders</th><th>Mode &amp; Time</th><th>Saved By</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${
+              mergedArchive.length
+                ? mergedArchive
+                    .slice(0, 30)
+                    .map(
+                      (rec) => `<tr>
+                        <td><strong>${escapeHtml(rec.date)}</strong>${rec.date === activeDay ? ' <span class="pill pill-healthy">Viewing</span>' : ""}</td>
+                        <td>${formatNum(rec.totalClosingStockKg, 0)} kg (${formatNum(rec.totalClosingBags, 1)} b)</td>
+                        <td>${formatNum(rec.totalProducedDayKg, 0)} kg (${rec.totalProducedDayBags || 0} b)</td>
+                        <td>${formatNum(rec.totalDispatchedDayKg, 0)} kg (${rec.totalDispatchedDayBags || 0} b)</td>
+                        <td>${formatNum(rec.totalOpenOrdersSnapshotKg, 0)} kg (${rec.ordersCount || 0} ord)</td>
+                        <td><span class="pill ${rec.saveMode === "Manual" ? "pill-warn" : "pill-healthy"}">${escapeHtml(rec.saveMode || "Auto")}</span> ${escapeHtml(rec.savedTimeLabel || "")}</td>
+                        <td>${escapeHtml(rec.savedByEmail || "System")}</td>
+                        <td><button class="btn btn-sm" data-open-archived-date="${escapeHtml(rec.date)}">Open</button></td>
+                      </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="8" class="empty-state">No archived daily snapshots yet — an automatic snapshot saves as soon as workspace data loads.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+export function renderAiOpsTab(state, summaries, kpis) {
+  const aiState = state.aiOps || {};
+  const insight = aiState.insight || null;
+  const isAnalyzing = Boolean(aiState.analyzing);
+  const aiError = aiState.error || "";
+  const messages = Array.isArray(aiState.messages) ? aiState.messages : [];
+  const isSending = Boolean(aiState.chatSending);
+
+  const forecasts = computeRawMaterialForecasts({
+    materials: state.rawMaterials,
+    batches: state.batches,
+    schedules: state.schedules,
+    boms: state.boms,
+    lookbackDays: state.simLookbackDays
+  });
+  const urgentRawCount = forecasts.filter((f) => f.status !== "Healthy").length;
+
+  const quickPrompts = [
+    "Which SKUs will stock out first?",
+    "Plan next 24h production shift",
+    "Summarize recovery losses < 98.5%",
+    "Which customer orders are at risk?",
+    "Check raw material restock urgency"
+  ];
+
+  let intelligenceBody = `
+    <div class="ai-section-box">
+      <div style="font-size:13px; color:var(--muted); line-height:1.5;">
+        Click <strong>Analyze</strong> to run Gemini structured risk &amp; next-shift analysis grounded in your live Bulacan Plant Firestore inventory, open orders, batches, schedules, and raw materials.
+      </div>
+    </div>
+  `;
+
+  if (isAnalyzing) {
+    intelligenceBody = `
+      <div class="ai-section-box healthy">
+        <div style="font-weight:700;">Analyzing Bulacan Plant telemetry with Gemini (gemini-3.8-flash)...</div>
+        <div style="font-size:12px; color:var(--muted);">Evaluating ${summaries.length} SKUs, ${state.orders.length} orders, ${state.batches.length} batches, and ${state.rawMaterials.length} raw materials.</div>
+      </div>
+    `;
+  } else if (aiError) {
+    intelligenceBody = `
+      <div class="ai-section-box critical">
+        <div class="ai-section-title" style="color:var(--critical);">Gemini AI Connection Error</div>
+        <div style="font-size:13px; color:#6b1f18; line-height:1.45;">${escapeHtml(aiError)}</div>
+        <div style="font-size:11px; color:var(--muted);">Verify Firebase AI Logic / Gemini API is enabled on project <code>${FIRESTORE_PROJECT_ID}</code> and retry.</div>
+      </div>
+    `;
+  } else if (insight) {
+    const stockouts = Array.isArray(insight.stockoutAlerts) ? insight.stockoutAlerts : [];
+    const warnings = Array.isArray(insight.recoveryWarnings) ? insight.recoveryWarnings : [];
+    const recs = Array.isArray(insight.shiftRecommendations) ? insight.shiftRecommendations : [];
+    intelligenceBody = `
+      <div class="ai-section-box healthy">
+        <div class="ai-section-title" style="color:var(--emerald);">Executive Summary</div>
+        <div style="font-size:13px; line-height:1.5;">${escapeHtml(insight.executiveSummary || "Analysis complete.")}</div>
+      </div>
+      <div class="ai-section-box critical">
+        <div class="ai-section-title" style="color:var(--critical);">Stockout &amp; Order Shortfall Alerts (${stockouts.length})</div>
+        ${
+          stockouts.length
+            ? `<ul class="ai-bullet-list">${stockouts.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>`
+            : `<div style="font-size:12px; color:var(--muted);">No immediate stockout alerts flagged.</div>`
+        }
+      </div>
+      <div class="ai-section-box warn">
+        <div class="ai-section-title" style="color:#854d0e;">Recovery Variance Warnings (${warnings.length})</div>
+        ${
+          warnings.length
+            ? `<ul class="ai-bullet-list">${warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>`
+            : `<div style="font-size:12px; color:var(--muted);">All recent production batches are within recovery targets.</div>`
+        }
+      </div>
+      <div class="ai-section-box">
+        <div class="ai-section-title" style="color:var(--emerald-dark);">Next-Shift Production Recommendations (${recs.length})</div>
+        ${
+          recs.length
+            ? `<ul class="ai-bullet-list">${recs.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>`
+            : `<div style="font-size:12px; color:var(--muted);">No shift recommendations returned.</div>`
+        }
+      </div>
+    `;
+  }
+
+  return `
+    <div class="ai-split">
+      <div class="card" style="display:grid; gap:12px;">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>Gemini Plant Intelligence</h3>
+            <div style="font-size:12px; color:var(--muted);">Structured risk &amp; shift planner • Model: <code>gemini-3.8-flash</code></div>
+          </div>
+          <button id="ai-analyze-btn" class="btn btn-primary btn-sm" ${isAnalyzing ? "disabled" : ""}>${isAnalyzing ? "Analyzing..." : "Analyze"}</button>
+        </div>
+
+        <div class="chip-row">
+          <span class="pill pill-neutral">Avail: ${formatNum(kpis.totalStockKg, 0)} kg</span>
+          <span class="pill ${kpis.openOrderKg > 0 ? "pill-warn" : "pill-neutral"}">Open Ord: ${formatNum(kpis.openOrderKg, 0)} kg</span>
+          <span class="pill ${kpis.avgRecoveryPct < 98.5 ? "pill-warn" : "pill-healthy"}">Recovery: ${formatNum(kpis.avgRecoveryPct, 1)}%</span>
+          <span class="pill ${kpis.criticalSkus > 0 ? "pill-critical" : "pill-healthy"}">${kpis.criticalSkus} Critical SKUs</span>
+          <span class="pill ${urgentRawCount > 0 ? "pill-warn" : "pill-healthy"}">${urgentRawCount} Raw Alerts</span>
+        </div>
+
+        ${intelligenceBody}
+      </div>
+
+      <div class="card ai-chat-card">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>Plant Ops Assistant Chat</h3>
+            <div style="font-size:12px; color:var(--muted);">Multi-turn supervisor advisor grounded in live workspace state</div>
+          </div>
+          ${messages.length ? `<button id="ai-clear-chat-btn" class="btn btn-sm" ${isSending ? "disabled" : ""}>Reset Chat</button>` : ""}
+        </div>
+
+        <div class="chip-row no-print">
+          ${quickPrompts
+            .map(
+              (qp) =>
+                `<button type="button" class="chip" data-ai-quick-prompt="${escapeHtml(qp)}" ${isSending ? "disabled" : ""}>${escapeHtml(qp)}</button>`
+            )
+            .join("")}
+        </div>
+
+        <div id="ai-chat-feed" class="ai-chat-messages">
+          ${
+            messages.length
+              ? messages
+                  .map(
+                    (m) => `
+                    <div class="ai-bubble ${m.isUser ? "user" : "assistant"}">
+                      ${m.text ? escapeHtml(m.text) : m.isStreaming ? "Thinking with live Bulacan Plant context..." : ""}${m.isStreaming && m.text ? " ▌" : ""}
+                    </div>`
+                  )
+                  .join("")
+              : `<div class="empty-state" style="margin:auto;">Ask a question below or click a quick prompt above to consult the FeedMill AI Operations Planner.</div>`
+          }
+        </div>
+
+        <form id="ai-chat-form" class="ai-chat-input-row">
+          <input id="ai-chat-input" type="text" placeholder="Ask about stockouts, open orders, shift plan, or raw materials..." value="${escapeHtml(aiState.draftPrompt || "")}" ${isSending ? "disabled" : ""} />
+          <button id="ai-chat-send-btn" type="submit" class="btn btn-primary btn-sm" ${isSending ? "disabled" : ""}>${isSending ? "Sending..." : "Send"}</button>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
+export function renderTeamTab(state, activeRole, {
+  isLocal,
+  currentUrl,
+  portalUrl,
+  availableWorkspaces = [],
+  workspaceSync = {},
+  deepLinkParams = {},
+  pinnedPendingInviteId = ""
+}) {
   const pendingInvites = state.workspaceInvites.filter((i) => i.status === "Pending");
+  const myPending = state.myInvites.filter((i) => i.status === "Pending");
+  const sharedWorkspaces = availableWorkspaces.filter((w) => w.workspaceOwnerId !== state.user?.uid);
   const ownerEmailDisplay =
     state.activeWorkspaceOwnerId === state.user?.uid
       ? state.user?.email
-      : state.workspaceInvites.find((i) => i.ownerEmail)?.ownerEmail || "Owner";
+      : state.workspaceInvites.find((i) => i.ownerEmail)?.ownerEmail ||
+        availableWorkspaces.find((w) => w.workspaceOwnerId === state.activeWorkspaceOwnerId)?.ownerEmail ||
+        "Owner";
 
   return `
+    <div class="card" style="display:grid; gap:12px;">
+      <div class="section-head" style="margin-bottom:0;">
+        <div>
+          <h3>Plant Workspaces &amp; Live Shared Sync (${availableWorkspaces.length})</h3>
+          <div style="font-size:12px; color:var(--muted);">Switch between your Personal Plant Workspace and any Shared Plant Workspace you have joined.</div>
+        </div>
+        <button id="refresh-workspaces-btn" class="btn btn-sm">Refresh Live Sync</button>
+      </div>
+
+      ${
+        workspaceSync.inviteError || workspaceSync.collectionError
+          ? `<div class="banner banner-critical">
+              <div>
+                <strong>Live Sync Warning</strong>
+                <div style="font-size:12px; color:#6b1f18;">${escapeHtml(workspaceSync.inviteError || workspaceSync.collectionError)}</div>
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div class="workspace-list">
+        ${availableWorkspaces
+          .map((w) => {
+            const isActive = w.workspaceOwnerId === state.activeWorkspaceOwnerId;
+            const isPersonal = w.workspaceOwnerId === state.user?.uid;
+            return `
+              <div class="workspace-item ${isActive ? "active" : ""}">
+                <div>
+                  <strong>${escapeHtml(w.label)}</strong>
+                  <div style="font-size:12px; color:var(--muted);">
+                    ${isPersonal ? "Owner Personal Workspace" : "Live Shared Workspace"} • Role: <strong>${escapeHtml(w.role)}</strong> • ID: <code>${escapeHtml(w.workspaceOwnerId.slice(0, 12))}...</code>
+                  </div>
+                </div>
+                <div class="action-cell">
+                  ${
+                    isActive
+                      ? `<span class="pill pill-healthy">Active Now</span>`
+                      : `<button class="btn btn-primary btn-sm" data-switch-workspace="${escapeHtml(w.workspaceOwnerId)}">Switch Workspace</button>`
+                  }
+                  ${
+                    !isPersonal
+                      ? `<button class="btn btn-danger btn-sm" data-leave-workspace="${escapeHtml(w.workspaceOwnerId)}">Leave</button>`
+                      : ""
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+
+      ${
+        sharedWorkspaces.length === 0
+          ? `<div class="banner ${myPending.length ? "banner-warn" : ""}">
+              <div>
+                <strong>${myPending.length ? `You have ${myPending.length} pending workspace invite above — click "Accept & Switch"` : "No live shared workspace joined yet on this account"}</strong>
+                <div style="font-size:12px; color:#36453e; line-height:1.5; margin-top:4px;">
+                  1. To share one live plant between devices or teammates, open <strong>Invite Team Member</strong> from the Admin's Android app or Web portal (both connected to Firebase project <code>${FIRESTORE_PROJECT_ID}</code>).<br/>
+                  2. Sign in on the teammate's browser/phone with the exact invited Google email (${escapeHtml(state.user?.email || "your Google email")}) and click <strong>Accept &amp; Switch</strong>.<br/>
+                  3. Note: If invites were sent before the project migration, send a fresh invite so it is saved in this database.${
+                    deepLinkParams?.workspaceOwnerId && deepLinkParams.workspaceOwnerId !== state.user?.uid
+                      ? `<br/><strong>Invite link detected</strong> for workspace <code>${escapeHtml(deepLinkParams.workspaceOwnerId)}</code> — sign in with the invited Google email or ask the Admin to re-send the invite for this email.`
+                      : ""
+                  }
+                </div>
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div class="sync-diag-grid">
+        <div><strong>Firebase Project:</strong> <code>${FIRESTORE_PROJECT_ID}</code></div>
+        <div><strong>Database ID:</strong> <code>${FIRESTORE_DATABASE_ID.slice(0, 22)}...</code></div>
+        <div><strong>Signed-in Email:</strong> ${escapeHtml(state.user?.email || "—")} ${state.user?.emailVerified ? '<span class="pill pill-healthy">Verified</span>' : '<span class="pill pill-warn">Unverified</span>'}</div>
+        <div><strong>Active Data Counts:</strong> ${state.skus.length} SKUs • ${state.orders.length} Orders • ${state.batches.length} Batches</div>
+      </div>
+    </div>
+
     <div class="card" style="display:grid; gap:10px;">
       <div class="section-head" style="margin-bottom:0;">
         <h3>Computer &amp; Web Portal Connection</h3>
         <button id="copy-web-url-btn" class="btn btn-sm">${isLocal ? "Copy Active Local URL" : "Copy Website URL"}</button>
       </div>
       <div style="font-size:13px; color:var(--muted); line-height:1.5;">
-        This web app connects directly to Firebase project <strong>gen-lang-client-0966719090</strong> and the live All Plants Firestore database, syncing in real time with your Android app.
+        This web app connects directly to Firebase project <strong>${FIRESTORE_PROJECT_ID}</strong> and the live All Plants Firestore database, syncing in real time with your Android app.
       </div>
       <div style="font-size:12px; background:var(--surface-alt); border:1px solid var(--border); border-radius:10px; padding:10px 12px; word-break:break-all; display:grid; gap:6px;">
         <div><strong>${isLocal ? "Active Local Portal URL:" : "Portal URL:"}</strong> <span>${escapeHtml(currentUrl)}</span></div>
@@ -1462,13 +1982,14 @@ export function renderTeamTab(state, activeRole, { isLocal, currentUrl, portalUr
     </div>
 
     <div class="card">
-      <div class="section-head"><h3>Pending Invitations (${pendingInvites.length})</h3></div>
+      <div class="section-head"><h3>Pending Invitations Sent (${pendingInvites.length})</h3></div>
       ${
         pendingInvites.length
           ? `<div class="table-wrap"><table><thead><tr><th>Invited Email</th><th>Access Level</th><th>Delivery</th><th>Actions</th></tr></thead><tbody>
               ${pendingInvites
                 .map((inv) => {
                   const isUpdating = state.updatingAccessKeys.has(`invite:${inv.id}`);
+                  const isPinned = pinnedPendingInviteId && inv.id === pinnedPendingInviteId;
                   const roleCell = activeRole.canManageTeam
                     ? renderRoleSwitcher({
                         currentRole: inv.role,
@@ -1479,8 +2000,8 @@ export function renderTeamTab(state, activeRole, { isLocal, currentUrl, portalUr
                         disabled: isUpdating
                       })
                     : statusPill(resolveRole(inv.role).label);
-                  return `<tr>
-                    <td><strong>${escapeHtml(inv.memberEmail)}</strong></td>
+                  return `<tr ${isPinned ? 'style="background:var(--amber-soft);"' : ""}>
+                    <td><strong>${escapeHtml(inv.memberEmail)}</strong>${isPinned ? ' <span class="pill pill-warn">Invite Link</span>' : ""}</td>
                     <td>${roleCell}</td>
                     <td>${escapeHtml(inv.emailDeliveryStatus || "Pending sign-in")}</td>
                     <td class="action-cell">
@@ -1496,7 +2017,7 @@ export function renderTeamTab(state, activeRole, { isLocal, currentUrl, portalUr
                 })
                 .join("")}
             </tbody></table></div>`
-          : `<div class="empty-state">No pending team invitations.</div>`
+          : `<div class="empty-state">No pending team invitations sent from this workspace.</div>`
       }
     </div>
   `;
@@ -1525,7 +2046,7 @@ export function renderHistoryTab(state, activeRole) {
       </div>
 
       <div class="chip-row no-print">
-        ${["ALL", "Orders", "Dispatch", "Schedule", "Recovery", "Inventory", "Reprocess", "Customers", "Reports", "System"]
+        ${["ALL", "Orders", "Dispatch", "Schedule", "Recovery", "Inventory", "Reprocess", "Customers", "Reports", "AI Ops", "System"]
           .map(
             (cat) =>
               `<button type="button" class="chip ${state.historyCategoryFilter === cat ? "active" : ""}" data-history-cat="${cat}">${cat === "ALL" ? "All Categories" : cat}</button>`

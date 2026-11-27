@@ -410,10 +410,14 @@ object OperationsCalculator {
         batches: List<ProductionBatch>,
         dispatches: List<DispatchRecord>,
         orders: List<CustomerOrder>,
-        todayIso: String = todayIsoDate()
+        todayIso: String = todayIsoDate(),
+        extraDates: Collection<String> = emptyList()
     ): List<DailyPlantLog> {
         val dateSet = linkedSetOf<String>()
         if (parseDateOrNull(todayIso) != null) dateSet.add(todayIso)
+        extraDates.forEach { d ->
+            if (parseDateOrNull(d) != null) dateSet.add(d)
+        }
         batches.forEach { b ->
             if (parseDateOrNull(b.date) != null) dateSet.add(b.date)
             timestampToLocalIsoDate(b.createdAt)?.let { if (parseDateOrNull(it) != null) dateSet.add(it) }
@@ -569,9 +573,27 @@ object OperationsCalculator {
                 ordersEditedCount = orderRows.count { it.editedOnDay },
                 ordersPlacedCount = orderRows.count { it.placedOnDay },
                 ordersDueCount = orderRows.count { it.dueOnDay },
-                linkedDispatchOrdersCount = orderRows.count { it.dispatchedOnDayKg > 0.0 || it.dispatchedOnDayBags > 0L }
+                linkedDispatchOrdersCount = orderRows.count { it.dispatchedOnDayKg > 0.0 || it.dispatchedOnDayBags > 0L },
+                totalProducedDayBags = skuRows.sumOf { it.producedDayBags },
+                totalDispatchedDayBags = skuRows.sumOf { it.dispatchedDayBags },
+                totalReturnedDayKg = skuRows.sumOf { it.returnedDayKg }
             )
         }
+    }
+
+    fun computeDailyLogFingerprint(dayLog: DailyPlantLog): String {
+        val skuSig = dayLog.skuRows
+            .map { r ->
+                "${r.sku.productName.take(18)}:${r.closingStockKg.roundToInt()}:${r.producedDayKg.roundToInt()}:${r.dispatchedDayKg.roundToInt()}"
+            }
+            .sorted()
+            .joinToString(",")
+        val raw = "${dayLog.date}|${dayLog.totalClosingStockKg.roundToInt()}|${dayLog.totalProducedDayKg.roundToInt()}|${dayLog.totalDispatchedDayKg.roundToInt()}|${dayLog.totalOpenOrdersSnapshotKg.roundToInt()}|${dayLog.orderRows.size}|$skuSig"
+        var hash: UInt = 2166136261u
+        for (ch in raw) {
+            hash = (hash xor ch.code.toUInt()) * 16777619u
+        }
+        return "dl_${hash.toString(16)}"
     }
 
     fun computeRawMaterialForecasts(

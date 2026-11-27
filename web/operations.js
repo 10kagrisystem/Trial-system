@@ -643,55 +643,276 @@ export function computeRawMaterialForecasts({
     });
 }
 
-export function computeDailyLogs({ skus = [], batches = [], dispatches = [], orders = [], todayIso = todayIsoDate() }) {
+function firestoreTsToDate(ts) {
+  if (!ts) return null;
+  if (typeof ts.toDate === "function") return ts.toDate();
+  if (ts instanceof Date) return Number.isNaN(ts.getTime()) ? null : ts;
+  if (typeof ts.seconds === "number") return new Date(ts.seconds * 1000);
+  if (typeof ts === "string" || typeof ts === "number") {
+    const parsed = new Date(ts);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return null;
+}
+
+function timestampToIsoDate(ts, fallbackDate = "") {
+  const d = firestoreTsToDate(ts);
+  if (!d) return fallbackDate;
+  return todayIsoDate(d);
+}
+
+function timestampToTimeLabel(ts) {
+  const d = firestoreTsToDate(ts);
+  if (!d) return "";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function computeDailyLogs({
+  skus = [],
+  batches = [],
+  dispatches = [],
+  orders = [],
+  savedDailyLogs = [],
+  todayIso = todayIsoDate()
+}) {
   const dateSet = new Set();
   if (isValidIsoDateStr(todayIso)) dateSet.add(todayIso);
-  for (const b of batches) if (isValidIsoDateStr(b.date)) dateSet.add(b.date);
-  for (const d of dispatches) if (isValidIsoDateStr(d.date)) dateSet.add(d.date);
+  for (const b of batches) {
+    if (isValidIsoDateStr(b.date)) dateSet.add(b.date);
+    const c = timestampToIsoDate(b.createdAt);
+    const u = timestampToIsoDate(b.updatedAt);
+    if (isValidIsoDateStr(c)) dateSet.add(c);
+    if (isValidIsoDateStr(u)) dateSet.add(u);
+  }
+  for (const d of dispatches) {
+    if (isValidIsoDateStr(d.date)) dateSet.add(d.date);
+    const c = timestampToIsoDate(d.createdAt);
+    const u = timestampToIsoDate(d.updatedAt);
+    if (isValidIsoDateStr(c)) dateSet.add(c);
+    if (isValidIsoDateStr(u)) dateSet.add(u);
+  }
   for (const o of orders) {
     if (isValidIsoDateStr(o.orderDate)) dateSet.add(o.orderDate);
     if (isValidIsoDateStr(o.dueDate)) dateSet.add(o.dueDate);
+    const c = timestampToIsoDate(o.createdAt);
+    const u = timestampToIsoDate(o.updatedAt);
+    if (isValidIsoDateStr(c)) dateSet.add(c);
+    if (isValidIsoDateStr(u)) dateSet.add(u);
   }
+  for (const s of skus) {
+    const c = timestampToIsoDate(s.createdAt);
+    const u = timestampToIsoDate(s.updatedAt);
+    if (isValidIsoDateStr(c)) dateSet.add(c);
+    if (isValidIsoDateStr(u)) dateSet.add(u);
+  }
+  for (const sl of savedDailyLogs) {
+    if (isValidIsoDateStr(sl?.date)) dateSet.add(sl.date);
+  }
+
   const sortedDates = Array.from(dateSet).sort().reverse();
   const activeOrders = orders.filter((o) => o.status === "Open" || o.status === "Partially Dispatched");
 
   return sortedDates.map((day) => {
     const isToday = day === todayIso;
-    const skuRows = skus.map((sku) => {
-      const key = String(sku.productName || "").trim().toLowerCase();
-      const pBatches = batches.filter((b) => String(b.productName || "").trim().toLowerCase() === key);
-      const pDisp = dispatches.filter((d) => String(d.productName || "").trim().toLowerCase() === key);
-      const cumRec = pBatches.filter((b) => isValidIsoDateStr(b.date) && b.date <= day).reduce((s, b) => s + Number(b.actualRecoveredKg || 0), 0);
-      const cumDisp = pDisp.filter((d) => isValidIsoDateStr(d.date) && d.date <= day).reduce((s, d) => s + effectiveDispatchWeightKg(d), 0);
-      const closingStockKg = Number(sku.openingStockKg || 0) + cumRec - cumDisp;
-      const bagWt = Math.max(0.1, Number(sku.standardBagWeightKg || 25));
-      const dayBatches = pBatches.filter((b) => b.date === day);
-      const dayDisp = pDisp.filter((d) => d.date === day);
-      return {
-        sku,
-        closingStockKg,
-        closingBags: closingStockKg / bagWt,
-        producedDayKg: dayBatches.reduce((s, b) => s + Number(b.actualRecoveredKg || 0), 0),
-        producedDayBags: dayBatches.reduce((s, b) => s + Number(b.bagsProduced || 0), 0),
-        dispatchedDayKg: dayDisp.reduce((s, d) => s + effectiveDispatchWeightKg(d), 0),
-        dispatchedDayBags: dayDisp.reduce((s, d) => s + Number(d.bagsDispatched || 0), 0),
-        openOrdersSnapshotKg: activeOrders
-          .filter((o) => String(o.productName || "").trim().toLowerCase() === key && (isToday || o.orderDate <= day))
-          .reduce((s, o) => s + Math.max(0, Number(o.totalWeightKg || 0) - Number(o.dispatchedWeightKg || 0)), 0)
-      };
-    });
+    const dayDispatches = dispatches.filter((d) => d.date === day);
+    const dispByOrderOnDay = new Map();
+    for (const d of dayDispatches) {
+      if (!d.linkedOrderId) continue;
+      if (!dispByOrderOnDay.has(d.linkedOrderId)) dispByOrderOnDay.set(d.linkedOrderId, []);
+      dispByOrderOnDay.get(d.linkedOrderId).push(d);
+    }
 
-    const dayOrders = orders.filter((o) => o.orderDate === day || o.dueDate === day);
+    const skuRows = skus
+      .map((sku) => {
+        const key = String(sku.productName || "").trim().toLowerCase();
+        const pBatches = batches.filter((b) => String(b.productName || "").trim().toLowerCase() === key);
+        const pDisp = dispatches.filter((d) => String(d.productName || "").trim().toLowerCase() === key);
+        const cumRec = pBatches
+          .filter((b) => isValidIsoDateStr(b.date) && b.date <= day)
+          .reduce((s, b) => s + Number(b.actualRecoveredKg || 0), 0);
+        const cumDisp = pDisp
+          .filter((d) => isValidIsoDateStr(d.date) && d.date <= day)
+          .reduce((s, d) => s + effectiveDispatchWeightKg(d), 0);
+        const closingStockKg = Number(sku.openingStockKg || 0) + cumRec - cumDisp;
+        const bagWt = Math.max(0.1, Number(sku.standardBagWeightKg || 25));
+        const dayBatches = pBatches.filter((b) => b.date === day);
+        const dayDisp = pDisp.filter((d) => d.date === day);
+        const returnedDayKg = dayDisp
+          .filter((d) => d.returnConfirmed && Number(d.returnedWeightKg || 0) > 0)
+          .reduce((s, d) => s + Number(d.returnedWeightKg || 0), 0);
+
+        const skuUpd = timestampToIsoDate(sku.updatedAt);
+        const batchTouched = pBatches.some(
+          (b) => timestampToIsoDate(b.updatedAt) === day || timestampToIsoDate(b.createdAt) === day
+        );
+        const dispTouched = pDisp.some(
+          (d) => timestampToIsoDate(d.updatedAt) === day || timestampToIsoDate(d.createdAt) === day
+        );
+        const editedOnDay = skuUpd === day || batchTouched || dispTouched;
+        const touchDates = [
+          skuUpd === day ? firestoreTsToDate(sku.updatedAt) : null,
+          ...pBatches.map((b) => (timestampToIsoDate(b.updatedAt) === day ? firestoreTsToDate(b.updatedAt) : null)),
+          ...pDisp.map((d) => (timestampToIsoDate(d.updatedAt) === day ? firestoreTsToDate(d.updatedAt) : null))
+        ].filter(Boolean);
+        touchDates.sort((a, b) => b.getTime() - a.getTime());
+        const editedTimeLabel = editedOnDay && touchDates[0] ? timestampToTimeLabel(touchDates[0]) : "";
+
+        return {
+          sku,
+          closingStockKg,
+          closingBags: closingStockKg / bagWt,
+          producedDayKg: dayBatches.reduce((s, b) => s + Number(b.actualRecoveredKg || 0), 0),
+          producedDayBags: dayBatches.reduce((s, b) => s + Number(b.bagsProduced || 0), 0),
+          dispatchedDayKg: dayDisp.reduce((s, d) => s + effectiveDispatchWeightKg(d), 0),
+          dispatchedDayBags: dayDisp.reduce((s, d) => s + Number(d.bagsDispatched || 0), 0),
+          returnedDayKg,
+          openOrdersSnapshotKg: activeOrders
+            .filter((o) => String(o.productName || "").trim().toLowerCase() === key && (isToday || o.orderDate <= day))
+            .reduce((s, o) => s + Math.max(0, Number(o.totalWeightKg || 0) - Number(o.dispatchedWeightKg || 0)), 0),
+          editedOnDay,
+          editedTimeLabel
+        };
+      })
+      .sort((a, b) => {
+        if (Boolean(b.editedOnDay) !== Boolean(a.editedOnDay)) return b.editedOnDay ? 1 : -1;
+        const actB = b.dispatchedDayKg + b.producedDayKg;
+        const actA = a.dispatchedDayKg + a.producedDayKg;
+        if (actB !== actA) return actB - actA;
+        const secCmp = String(a.sku.section || "").localeCompare(String(b.sku.section || ""));
+        if (secCmp !== 0) return secCmp;
+        return String(a.sku.productName || "").localeCompare(String(b.sku.productName || ""));
+      });
+
+    const orderRows = orders
+      .map((order) => {
+        const placedOnDay = order.orderDate === day;
+        const dueOnDay = order.dueDate === day;
+        const ordUpd = timestampToIsoDate(order.updatedAt);
+        const editedOnDay = ordUpd === day;
+        const dayOrdDisps = order.id ? dispByOrderOnDay.get(order.id) || [] : [];
+        const dispatchedOnDayKg = dayOrdDisps.reduce((s, d) => s + effectiveDispatchWeightKg(d), 0);
+        const dispatchedOnDayBags = dayOrdDisps.reduce((s, d) => s + Number(d.bagsDispatched || 0), 0);
+        if (!(placedOnDay || dueOnDay || editedOnDay || dayOrdDisps.length > 0)) return null;
+        return {
+          order,
+          placedOnDay,
+          dueOnDay,
+          editedOnDay,
+          editedTimeLabel: editedOnDay ? timestampToTimeLabel(order.updatedAt) : "",
+          dispatchedOnDayKg,
+          dispatchedOnDayBags
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => {
+        if (Boolean(b.order.priority) !== Boolean(a.order.priority)) return b.order.priority ? 1 : -1;
+        if (Boolean(b.editedOnDay) !== Boolean(a.editedOnDay)) return b.editedOnDay ? 1 : -1;
+        if (Boolean(b.placedOnDay) !== Boolean(a.placedOnDay)) return b.placedOnDay ? 1 : -1;
+        return String(a.order.orderCode || "").localeCompare(String(b.order.orderCode || ""));
+      });
+
+    const dayOrders = orderRows.map((r) => r.order);
     return {
       date: day,
       isToday,
       skuRows,
+      orderRows,
       dayOrders,
       totalClosingStockKg: skuRows.reduce((s, r) => s + Math.max(0, r.closingStockKg), 0),
+      totalClosingBags: skuRows.reduce((s, r) => s + Math.max(0, r.closingBags), 0),
       totalProducedDayKg: skuRows.reduce((s, r) => s + r.producedDayKg, 0),
-      totalDispatchedDayKg: skuRows.reduce((s, r) => s + r.dispatchedDayKg, 0)
+      totalProducedDayBags: Math.round(skuRows.reduce((s, r) => s + Number(r.producedDayBags || 0), 0)),
+      totalDispatchedDayKg: skuRows.reduce((s, r) => s + r.dispatchedDayKg, 0),
+      totalDispatchedDayBags: Math.round(skuRows.reduce((s, r) => s + Number(r.dispatchedDayBags || 0), 0)),
+      totalReturnedDayKg: skuRows.reduce((s, r) => s + Number(r.returnedDayKg || 0), 0),
+      totalOpenOrdersSnapshotKg: skuRows.reduce((s, r) => s + Math.max(0, r.openOrdersSnapshotKg), 0),
+      skusEditedCount: skuRows.filter((r) => r.editedOnDay).length,
+      ordersEditedCount: orderRows.filter((r) => r.editedOnDay).length,
+      ordersPlacedCount: orderRows.filter((r) => r.placedOnDay).length,
+      ordersDueCount: orderRows.filter((r) => r.dueOnDay).length,
+      linkedDispatchOrdersCount: orderRows.filter((r) => r.dispatchedOnDayKg > 0 || r.dispatchedOnDayBags > 0).length
     };
   });
+}
+
+export function computeDailyLogFingerprint(dayLog) {
+  if (!dayLog || !dayLog.date) return "";
+  const skuSig = (dayLog.skuRows || [])
+    .map(
+      (r) =>
+        `${String(r.sku?.productName || "").slice(0, 18)}:${Math.round(Number(r.closingStockKg || 0))}:${Math.round(Number(r.producedDayKg || 0))}:${Math.round(Number(r.dispatchedDayKg || 0))}`
+    )
+    .sort()
+    .join(",");
+  let hash = 2166136261;
+  const raw = `${dayLog.date}|${Math.round(Number(dayLog.totalClosingStockKg || 0))}|${Math.round(Number(dayLog.totalProducedDayKg || 0))}|${Math.round(Number(dayLog.totalDispatchedDayKg || 0))}|${Math.round(Number(dayLog.totalOpenOrdersSnapshotKg || 0))}|${(dayLog.orderRows || []).length}|${skuSig}`;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const hex = (hash >>> 0).toString(16).padStart(8, "0");
+  return `${dayLog.date}_${Math.round(Number(dayLog.totalClosingStockKg || 0))}_${(dayLog.orderRows || []).length}_${hex}`.slice(0, 120);
+}
+
+export function buildDailyLogCreatePayload(uid, dayLog, meta = {}, serverTimestampValue) {
+  const now = new Date();
+  const timeLabel =
+    String(meta.savedTimeLabel || "").trim().slice(0, 32) ||
+    `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
+  const skuRows = (dayLog.skuRows || []).slice(0, 200).map((r) => ({
+    productName: String(r.sku?.productName || "").trim().slice(0, 120),
+    section: String(r.sku?.section || "").trim().slice(0, 40),
+    closingStockKg: Number(Math.max(0, Number(r.closingStockKg || 0)).toFixed(2)),
+    closingBags: Number(Math.max(0, Number(r.closingBags || 0)).toFixed(2)),
+    producedDayKg: Number(Math.max(0, Number(r.producedDayKg || 0)).toFixed(2)),
+    producedDayBags: Math.max(0, Math.round(Number(r.producedDayBags || 0))),
+    dispatchedDayKg: Number(Math.max(0, Number(r.dispatchedDayKg || 0)).toFixed(2)),
+    dispatchedDayBags: Math.max(0, Math.round(Number(r.dispatchedDayBags || 0))),
+    openOrdersSnapshotKg: Number(Math.max(0, Number(r.openOrdersSnapshotKg || 0)).toFixed(2)),
+    editedOnDay: Boolean(r.editedOnDay)
+  }));
+  const orderRows = (dayLog.orderRows || []).slice(0, 200).map((r) => ({
+    orderCode: String(r.order?.orderCode || "").trim().slice(0, 40),
+    customer: String(r.order?.customer || "").trim().slice(0, 120),
+    productName: String(r.order?.productName || "").trim().slice(0, 120),
+    totalWeightKg: Number(Math.max(0, Number(r.order?.totalWeightKg || 0)).toFixed(2)),
+    dispatchedWeightKg: Number(Math.max(0, Number(r.order?.dispatchedWeightKg || 0)).toFixed(2)),
+    dispatchedOnDayKg: Number(Math.max(0, Number(r.dispatchedOnDayKg || 0)).toFixed(2)),
+    status: String(r.order?.status || "Open").trim().slice(0, 32)
+  }));
+
+  return {
+    userId: String(uid || "").trim(),
+    date: isValidIsoDateStr(dayLog?.date) ? dayLog.date : todayIsoDate(now),
+    totalClosingStockKg: Number(Math.max(0, Number(dayLog?.totalClosingStockKg || 0)).toFixed(2)),
+    totalClosingBags: Number(Math.max(0, Number(dayLog?.totalClosingBags || 0)).toFixed(2)),
+    totalProducedDayKg: Number(Math.max(0, Number(dayLog?.totalProducedDayKg || 0)).toFixed(2)),
+    totalProducedDayBags: Math.max(0, Math.round(Number(dayLog?.totalProducedDayBags || 0))),
+    totalDispatchedDayKg: Number(Math.max(0, Number(dayLog?.totalDispatchedDayKg || 0)).toFixed(2)),
+    totalDispatchedDayBags: Math.max(0, Math.round(Number(dayLog?.totalDispatchedDayBags || 0))),
+    totalOpenOrdersSnapshotKg: Number(Math.max(0, Number(dayLog?.totalOpenOrdersSnapshotKg || 0)).toFixed(2)),
+    ordersCount: Math.max(0, Math.round((dayLog?.orderRows || []).length)),
+    ordersPlacedCount: Math.max(0, Math.round(Number(dayLog?.ordersPlacedCount || 0))),
+    ordersDueCount: Math.max(0, Math.round(Number(dayLog?.ordersDueCount || 0))),
+    skusCount: Math.max(0, Math.round((dayLog?.skuRows || []).length)),
+    skusEditedCount: Math.max(0, Math.round(Number(dayLog?.skusEditedCount || 0))),
+    snapshotHash: String(meta.snapshotHash || computeDailyLogFingerprint(dayLog) || "empty").slice(0, 128),
+    saveMode: meta.saveMode === "Manual" ? "Manual" : "Auto",
+    savedByEmail: String(meta.savedByEmail || "").trim().toLowerCase().slice(0, 160),
+    savedTimeLabel: timeLabel,
+    skuRows,
+    orderRows,
+    createdAt: serverTimestampValue,
+    updatedAt: serverTimestampValue
+  };
+}
+
+export function buildDailyLogUpdatePayload(dayLog, meta = {}, serverTimestampValue) {
+  const base = buildDailyLogCreatePayload("unused", dayLog, meta, serverTimestampValue);
+  delete base.userId;
+  delete base.date;
+  delete base.createdAt;
+  return base;
 }
 
 export function buildPlantReport({
@@ -1985,3 +2206,111 @@ export function wrapTextLines(text, maxWidth, measureText) {
   }
   return out.length ? out : [""];
 }
+
+export function buildAiPlantContextSnapshot({
+  kpis = {},
+  summaries = [],
+  batches = [],
+  schedules = [],
+  rawMaterials = [],
+  boms = []
+}) {
+  const lines = [
+    `KPIs: TotalAvail=${formatKg(kpis.totalStockKg)}kg (${formatBags(kpis.totalBags)} bags), TotalDispatched=${formatKg(kpis.totalDispatchedKg)}kg, OpenOrders=${formatKg(kpis.openOrderKg)}kg, AvgRecovery=${Number(kpis.avgRecoveryPct ?? 100).toFixed(2)}%, SKUsNeedingProd=${kpis.skusNeedingProd || 0}, CriticalSKUs=${kpis.criticalSkus || 0}`
+  ];
+
+  lines.push("Top Stocked & Critical SKUs:");
+  const seen = new Set();
+  const highlighted = [
+    ...summaries.filter((s) => s.availableStockKg > 0).slice(0, 8),
+    ...summaries.filter((s) => s.availableStockKg <= 0).slice(0, 6)
+  ].filter((s) => {
+    const key = String(s.sku?.productName || "");
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  for (const s of highlighted) {
+    const cover = !Number.isFinite(s.daysOfCover) ? "No recent dispatch" : `${Number(s.daysOfCover).toFixed(1)}d`;
+    lines.push(
+      `- ${s.sku.productName} [${s.sku.section}]: Avail=${formatKg(s.availableStockKg)}kg (${formatBags(s.availableBags)} bags), OpenOrd=${formatKg(s.openOrdersKg)}kg, AvgDisp=${formatKg(s.avgDailyDispatchKg)}kg/d, Cover=${cover}, NetNeeded=${formatKg(s.netProductionNeededKg)}kg (${s.suggestedBags} bags), Status=${s.status}, Line=${s.sku.defaultRemarks || ""}`
+    );
+  }
+
+  const lowRecBatches = batches.filter((b) => Number(b.recoveryPct ?? 100) < 98.5);
+  lines.push(
+    `Low Recovery Batches (<98.5%): ${
+      lowRecBatches.length === 0
+        ? "None"
+        : lowRecBatches
+            .slice(0, 10)
+            .map((b) => `${b.date} ${b.productName}: ${Number(b.recoveryPct || 0).toFixed(2)}% (${formatKg(b.varianceKg)}kg)`)
+            .join("; ")
+    }`
+  );
+
+  const activeSched = schedules.filter((sc) => sc.status !== "Completed" && sc.status !== "Cancelled");
+  lines.push(`Active Scheduled Queue (${activeSched.length}):`);
+  for (const sc of activeSched.slice(0, 6)) {
+    lines.push(
+      `- ${sc.scheduledDate} | ${sc.productName} | ${sc.targetBags} bags (${formatKg(sc.expectedWeightKg)}kg) | ${sc.lineRemarks} | ${sc.priority} | ${sc.status}`
+    );
+  }
+
+  if (rawMaterials.length > 0) {
+    const forecasts = computeRawMaterialForecasts({ materials: rawMaterials, batches, schedules, boms });
+    const urgentRaw = forecasts.filter((f) => f.status !== "Healthy").slice(0, 6);
+    lines.push(
+      `Raw Materials Alert Watch (${urgentRaw.length}/${rawMaterials.length}): ${
+        urgentRaw.length === 0
+          ? "All raw materials healthy"
+          : urgentRaw
+              .map((f) => `${f.material.name} (${formatKg(f.material.currentStockKg)}kg on hand, ${f.projectedRunOutLabel}, ${f.status})`)
+              .join("; ")
+      }`
+    );
+  }
+
+  return lines.join("\n");
+}
+
+export function resolveWorkspaceSelection({
+  savedWorkspaceId = "",
+  personalUid = "",
+  myInvites = [],
+  deepLinkParams = {}
+}) {
+  const cleanPersonal = String(personalUid || "").trim();
+  const cleanSaved = String(savedWorkspaceId || "").trim();
+  const activeShared = (Array.isArray(myInvites) ? myInvites : []).filter(
+    (inv) => inv && inv.status === "Active" && inv.workspaceOwnerId && inv.workspaceOwnerId !== cleanPersonal
+  );
+  const validOwnerIds = new Set([cleanPersonal, ...activeShared.map((i) => i.workspaceOwnerId)].filter(Boolean));
+
+  const linkedOwnerId = String(deepLinkParams?.workspaceOwnerId || "").trim();
+  const linkedInviteId = String(deepLinkParams?.inviteId || "").trim();
+
+  const matchingPendingInvite = (Array.isArray(myInvites) ? myInvites : []).find(
+    (inv) =>
+      inv &&
+      inv.status === "Pending" &&
+      ((linkedInviteId && inv.id === linkedInviteId) || (linkedOwnerId && inv.workspaceOwnerId === linkedOwnerId))
+  ) || null;
+
+  let targetWorkspaceId = cleanPersonal;
+  if (linkedOwnerId && validOwnerIds.has(linkedOwnerId)) {
+    targetWorkspaceId = linkedOwnerId;
+  } else if (cleanSaved && validOwnerIds.has(cleanSaved)) {
+    targetWorkspaceId = cleanSaved;
+  } else if (!cleanSaved && activeShared.length > 0) {
+    targetWorkspaceId = activeShared[0].workspaceOwnerId;
+  }
+
+  return {
+    targetWorkspaceId,
+    pinnedPendingInvite: matchingPendingInvite,
+    linkedOwnerPendingJoin: Boolean(linkedOwnerId && !validOwnerIds.has(linkedOwnerId))
+  };
+}
+

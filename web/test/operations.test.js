@@ -6,14 +6,17 @@ import {
   WORKSPACE_ROLE_OPTIONS,
   availableDailyLogSections,
   availablePlantSections,
+  buildAiPlantContextSnapshot,
   buildBatchCreatePayload,
   buildBomCreatePayload,
   buildBreadcrumbPayload,
   buildCsvReport,
   buildCustomerCreatePayload,
+  buildDailyLogCreatePayload,
   buildDailyLogCsv,
   buildDailyLogMessengerText,
   buildDailyLogSnapshotPayload,
+  buildDailyLogUpdatePayload,
   buildDetailedEmailReportText,
   buildDispatchCreatePayload,
   buildGmailWebComposeUrl,
@@ -36,6 +39,7 @@ import {
   buildSkuUpdatePayload,
   buildWebInviteLink,
   buildWorkspaceInvitePayload,
+  computeDailyLogFingerprint,
   computeDailyLogs,
   computeKpis,
   computeRawMaterialForecasts,
@@ -47,6 +51,7 @@ import {
   orderedSectionsForNames,
   parseBulkBatchRows,
   parseInviteQueryParams,
+  resolveWorkspaceSelection,
   wrapTextLines
 } from "../operations.js";
 
@@ -523,5 +528,90 @@ test("wrapTextLines wraps paragraphs, words, and unbroken tokens cleanly", () =>
     ["Line one", "here", "Supercal", "ifragili", "stic"]
   );
 });
+
+test("daily log auto-save payloads, fingerprint, AI context builder, and workspace resolver", () => {
+  const skus = [
+    { productName: "Hog Starter Crumble", section: "SAN ROQUE", openingStockKg: 500, standardBagWeightKg: 25 }
+  ];
+  const batches = [
+    { date: "2026-11-27", section: "SAN ROQUE", productName: "Hog Starter Crumble", bagsProduced: 20, expectedWeightKg: 500, actualRecoveredKg: 490, recoveryPct: 98.0, varianceKg: -10 }
+  ];
+  const dispatches = [
+    { id: "d1", date: "2026-11-27", productName: "Hog Starter Crumble", bagsDispatched: 4, totalWeightKg: 100, linkedOrderId: "o1" }
+  ];
+  const orders = [
+    { id: "o1", orderCode: "PO-1", orderDate: "2026-11-27", dueDate: "2026-11-28", productName: "Hog Starter Crumble", customer: "Farm A", totalWeightKg: 300, dispatchedWeightKg: 100, status: "Partially Dispatched" }
+  ];
+  const logs = computeDailyLogs({
+    skus,
+    batches,
+    dispatches,
+    orders,
+    savedDailyLogs: [{ date: "2026-11-20" }],
+    todayIso: "2026-11-27"
+  });
+  assert.ok(logs.some((l) => l.date === "2026-11-20"));
+  const log27 = logs.find((l) => l.date === "2026-11-27");
+  assert.ok(log27);
+  assert.equal(log27.orderRows.length, 1);
+  assert.equal(log27.orderRows[0].dispatchedOnDayKg, 100);
+  assert.equal(log27.totalProducedDayBags, 20);
+  assert.equal(log27.totalDispatchedDayBags, 4);
+
+  const fp1 = computeDailyLogFingerprint(log27);
+  assert.ok(fp1.startsWith("2026-11-27_"));
+
+  const createPayload = buildDailyLogCreatePayload("owner_1", log27, { saveMode: "Auto", savedByEmail: "Op@10K.ph" }, "TS");
+  assert.deepEqual(Object.keys(createPayload).sort(), [
+    "createdAt", "date", "orderRows", "ordersCount", "ordersDueCount", "ordersPlacedCount",
+    "saveMode", "savedByEmail", "savedTimeLabel", "skuRows", "skusCount", "skusEditedCount",
+    "snapshotHash", "totalClosingBags", "totalClosingStockKg", "totalDispatchedDayBags",
+    "totalDispatchedDayKg", "totalOpenOrdersSnapshotKg", "totalProducedDayBags", "totalProducedDayKg",
+    "updatedAt", "userId"
+  ]);
+  assert.equal(createPayload.savedByEmail, "op@10k.ph");
+  const updatePayload = buildDailyLogUpdatePayload(log27, { saveMode: "Manual" }, "TS2");
+  assert.equal(updatePayload.saveMode, "Manual");
+  assert.equal("userId" in updatePayload, false);
+
+  const summaries = computeSkuSummaries({ skus, batches, dispatches, orders });
+  const kpis = computeKpis({ summaries, orders, dispatches, batches, rawMaterials: [], schedules: [] });
+  const aiCtx = buildAiPlantContextSnapshot({ kpis, summaries, batches, schedules: [] });
+  assert.match(aiCtx, /KPIs: TotalAvail=/);
+  assert.match(aiCtx, /Low Recovery Batches \(<98.5%\): 2026-11-27 Hog Starter Crumble: 98.00%/);
+
+  const invList = [
+    { id: "inv_active", status: "Active", workspaceOwnerId: "owner_shared" },
+    { id: "inv_pending", status: "Pending", workspaceOwnerId: "owner_pending" }
+  ];
+  assert.equal(
+    resolveWorkspaceSelection({
+      savedWorkspaceId: "uid_me",
+      personalUid: "uid_me",
+      myInvites: invList,
+      deepLinkParams: { workspaceOwnerId: "owner_shared" }
+    }).targetWorkspaceId,
+    "owner_shared"
+  );
+  assert.equal(
+    resolveWorkspaceSelection({
+      savedWorkspaceId: "",
+      personalUid: "uid_me",
+      myInvites: invList,
+      deepLinkParams: {}
+    }).targetWorkspaceId,
+    "owner_shared"
+  );
+  const pendingRes = resolveWorkspaceSelection({
+    savedWorkspaceId: "uid_me",
+    personalUid: "uid_me",
+    myInvites: invList,
+    deepLinkParams: { inviteId: "inv_pending", workspaceOwnerId: "owner_pending" }
+  });
+  assert.equal(pendingRes.targetWorkspaceId, "uid_me");
+  assert.equal(pendingRes.pinnedPendingInvite?.id, "inv_pending");
+  assert.equal(pendingRes.linkedOwnerPendingJoin, true);
+});
+
 
 

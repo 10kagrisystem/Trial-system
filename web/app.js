@@ -1,11 +1,11 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js";
 import {
   GoogleAuthProvider,
   getAuth,
   onAuthStateChanged,
   signInWithPopup,
   signOut
-} from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+} from "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js";
 import {
   collection,
   deleteDoc,
@@ -19,7 +19,13 @@ import {
   updateDoc,
   where,
   writeBatch
-} from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+} from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
+import {
+  GoogleAIBackend,
+  Schema,
+  getAI,
+  getGenerativeModel
+} from "https://www.gstatic.com/firebasejs/11.10.0/firebase-ai.js";
 import {
   FIREBASE_CONFIG,
   FIRESTORE_DATABASE_ID,
@@ -29,6 +35,7 @@ import {
   REPORT_SECTION_OPTIONS,
   availableDailyLogSections,
   availablePlantSections,
+  buildAiPlantContextSnapshot,
   buildBatchCreatePayload,
   buildBatchUpdatePayload,
   buildBomCreatePayload,
@@ -37,9 +44,11 @@ import {
   buildCsvReport,
   buildCustomerCreatePayload,
   buildCustomerUpdatePayload,
+  buildDailyLogCreatePayload,
   buildDailyLogCsv,
   buildDailyLogMessengerText,
   buildDailyLogSnapshotPayload,
+  buildDailyLogUpdatePayload,
   buildDetailedEmailReportText,
   buildDispatchCreatePayload,
   buildDispatchUpdatePayload,
@@ -67,6 +76,7 @@ import {
   buildSkuUpdatePayload,
   buildWebInviteLink,
   buildWorkspaceInvitePayload,
+  computeDailyLogFingerprint,
   computeDailyLogs,
   computeKpis,
   computeRawMaterialForecasts,
@@ -77,13 +87,16 @@ import {
   parseBulkBatchRows,
   parseInviteQueryParams,
   resolveRole,
+  resolveWorkspaceSelection,
   resolvedDispatchStatus,
   todayIsoDate
 } from "./operations.js";
 import {
   escapeHtml,
   formatNum,
+  renderAiOpsTab,
   renderCustomersTab,
+  renderDailyLogTab,
   renderDispatchedTab,
   renderHistoryTab,
   renderInventoryTab,
@@ -122,11 +135,13 @@ import {
 const firebaseApp = initializeApp(FIREBASE_CONFIG);
 const auth = getAuth(firebaseApp);
 const db = getFirestore(firebaseApp, FIRESTORE_DATABASE_ID);
+const aiBackend = getAI(firebaseApp, { backend: new GoogleAIBackend() });
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
 
 const TABS = [
   { id: "summary", label: "Summary", subtitle: "Live KPIs, plant section cards & alerts" },
+  { id: "daily_log", label: "Daily Log", subtitle: "Auto-saving daily plant inventory, production, dispatches & orders" },
   { id: "inventory", label: "Finished Goods", subtitle: "Real-time SKU stock, cover & milling needs" },
   { id: "orders", label: "Orders", subtitle: "Customer orders & fulfillment tracking" },
   { id: "dispatched", label: "Dispatched", subtitle: "Delivery receipts, returns & gate holds" },
@@ -136,6 +151,7 @@ const TABS = [
   { id: "reprocess", label: "Reprocess", subtitle: "Returned feed quarantine & inventory restoration" },
   { id: "customers", label: "Customers", subtitle: "Customer directory & fulfillment summary" },
   { id: "reports", label: "Reports", subtitle: "CSV, Excel, PDF, Messenger/Email sharing, JSON backup & reset" },
+  { id: "ai_ops", label: "AI Ops", subtitle: "Gemini plant intelligence, risk alerts & supervisor assistant" },
   { id: "team", label: "Team & Access", subtitle: "Shared workspace, invites & role permissions" },
   { id: "history", label: "History", subtitle: "Recent workspace actions & sync audit trail" }
 ];
@@ -156,10 +172,21 @@ const state = {
   reprocessItems: [],
   customers: [],
   breadcrumbs: [],
+  savedDailyLogs: [],
+  localDailyLogs: [],
   teamMembers: [],
   workspaceInvites: [],
   plantSettings: null,
   myMemberRecord: null,
+  hydratedCollections: new Set(),
+  hadSavedWorkspaceChoice: false,
+  workspaceSync: {
+    inviteError: "",
+    collectionError: "",
+    lastSyncTime: ""
+  },
+  pinnedPendingInviteId: "",
+  deepLinkApplied: false,
   updatingAccessKeys: new Set(),
   unsubInvites: null,
   unsubWorkspace: [],
@@ -175,6 +202,16 @@ const state = {
   scheduleStatusFilter: "ALL",
   recoverySubTab: "batches",
   selectedDailyLogDate: "",
+  dailySectionFilter: "ALL",
+  dailyActivityOnly: false,
+  dailyLogViewMode: "all",
+  dailyAutoSaveStatus: {
+    saving: false,
+    error: "",
+    lastSavedDate: "",
+    lastSavedTime: "",
+    mode: ""
+  },
   materialsSubTab: "all",
   rawSectorFilter: "ALL",
   rawRiskFilter: "ALL",
@@ -186,7 +223,15 @@ const state = {
   reportEndDate: todayIsoDate(),
   reportSectionFilter: "ALL",
   reportIncludedSections: [...REPORT_SECTION_OPTIONS],
-  historyCategoryFilter: "ALL"
+  historyCategoryFilter: "ALL",
+  aiOps: {
+    analyzing: false,
+    error: "",
+    insight: null,
+    messages: [],
+    chatSending: false,
+    draftPrompt: ""
+  }
 };
 
 const deepLinkParams = parseInviteQueryParams(window.location.search);
@@ -311,7 +356,434 @@ async function commitOperationsInChunks(ops) {
   }
 }
 
+let dailyAutoSaveTimer = null;
+let lastAutoSaveDateSeen = todayIsoDate();
+
+function readLocalDailyLogs(ownerId) {
+  if (!ownerId) return [];
+  try {
+    const raw = localStorage.getItem(`10k_daily_logs_${ownerId}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function writeLocalDailyLog(ownerId, record) {
+  if (!ownerId || !record?.date) return;
+  const existing = readLocalDailyLogs(ownerId).filter((r) => r?.date && r.date !== record.date);
+  const updated = [record, ...existing].sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 120);
+  try {
+    localStorage.setItem(`10k_daily_logs_${ownerId}`, JSON.stringify(updated));
+  } catch (_) {}
+  state.localDailyLogs = updated;
+}
+
+function coreCollectionsHydrated() {
+  return (
+    state.hydratedCollections.has("skus") &&
+    state.hydratedCollections.has("orders") &&
+    state.hydratedCollections.has("dispatches") &&
+    state.hydratedCollections.has("production_batches") &&
+    state.hydratedCollections.has("daily_logs")
+  );
+}
+
+async function persistDailyLogSnapshot(targetDate = todayIsoDate(), saveMode = "Auto") {
+  const ownerId = state.activeWorkspaceOwnerId;
+  if (!ownerId || !state.user) return;
+  const logs = computeDailyLogs({
+    skus: state.skus,
+    batches: state.batches,
+    dispatches: state.dispatches,
+    orders: state.orders,
+    savedDailyLogs: state.savedDailyLogs,
+    todayIso: todayIsoDate()
+  });
+  const dayLog = logs.find((l) => l.date === targetDate) || logs[0];
+  if (!dayLog) return;
+
+  const snapshotHash = computeDailyLogFingerprint(dayLog);
+  const existingCloud = state.savedDailyLogs.find((d) => d.date === dayLog.date);
+  const now = new Date();
+  const savedTimeLabel = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
+
+  const localCopy = {
+    ...buildDailyLogCreatePayload(
+      ownerId,
+      dayLog,
+      {
+        saveMode,
+        snapshotHash,
+        savedByEmail: state.user?.email || "",
+        savedTimeLabel
+      },
+      now.toISOString()
+    ),
+    id: dayLog.date
+  };
+  writeLocalDailyLog(ownerId, localCopy);
+
+  if (!getActiveRole().canWriteOperations) {
+    render();
+    return;
+  }
+  if (!coreCollectionsHydrated()) return;
+
+  if (saveMode === "Auto" && existingCloud && existingCloud.snapshotHash === snapshotHash) {
+    return;
+  }
+
+  state.dailyAutoSaveStatus = {
+    ...state.dailyAutoSaveStatus,
+    saving: true,
+    error: ""
+  };
+  if (state.activeTab === "daily_log") render();
+
+  try {
+    const logRef = doc(db, "users", ownerId, "daily_logs", dayLog.date);
+    if (existingCloud) {
+      await updateDoc(
+        logRef,
+        buildDailyLogUpdatePayload(
+          dayLog,
+          {
+            saveMode,
+            snapshotHash,
+            savedByEmail: state.user?.email || "",
+            savedTimeLabel
+          },
+          serverTimestamp()
+        )
+      );
+    } else {
+      await setDoc(
+        logRef,
+        buildDailyLogCreatePayload(
+          ownerId,
+          dayLog,
+          {
+            saveMode,
+            snapshotHash,
+            savedByEmail: state.user?.email || "",
+            savedTimeLabel
+          },
+          serverTimestamp()
+        )
+      );
+    }
+    state.dailyAutoSaveStatus = {
+      saving: false,
+      error: "",
+      lastSavedDate: dayLog.date,
+      lastSavedTime: savedTimeLabel,
+      mode: saveMode
+    };
+    if (saveMode === "Manual") {
+      showToast(`Saved Daily Log snapshot for ${dayLog.date}.`);
+      logBreadcrumb({
+        category: "Reports",
+        action: "Saved Daily Log Snapshot",
+        details: `${dayLog.date} (${saveMode})`,
+        entityRef: dayLog.date,
+        severity: "Success"
+      });
+    }
+  } catch (err) {
+    console.warn("Daily log auto-save error:", err);
+    state.dailyAutoSaveStatus = {
+      saving: false,
+      error: err?.message || "Could not write daily log to Firestore.",
+      lastSavedDate: dayLog.date,
+      lastSavedTime: savedTimeLabel,
+      mode: saveMode
+    };
+    if (saveMode === "Manual") {
+      showToast(err?.message || "Failed to save Daily Log snapshot.");
+    }
+  }
+  render();
+}
+
+function scheduleAutoSaveDailyLogs() {
+  if (!state.user || !state.activeWorkspaceOwnerId) return;
+  if (!coreCollectionsHydrated()) return;
+  clearTimeout(dailyAutoSaveTimer);
+  dailyAutoSaveTimer = setTimeout(() => {
+    persistDailyLogSnapshot(todayIsoDate(), "Auto");
+  }, 1200);
+}
+
+// Roll over automatically at midnight if browser stays open
+setInterval(() => {
+  const nowDay = todayIsoDate();
+  if (nowDay !== lastAutoSaveDateSeen) {
+    const prevDay = lastAutoSaveDateSeen;
+    lastAutoSaveDateSeen = nowDay;
+    if (state.user && state.activeWorkspaceOwnerId && coreCollectionsHydrated()) {
+      persistDailyLogSnapshot(prevDay, "Auto").then(() => persistDailyLogSnapshot(nowDay, "Auto"));
+    }
+  }
+}, 60_000);
+
+// Firebase AI Logic (Gemini 3.8 Flash)
+const aiInsightSchema = Schema.object({
+  properties: {
+    executiveSummary: Schema.string({
+      description: "2-3 sentence operational summary of Bulacan Plant inventory, recovery, and dispatch health."
+    }),
+    stockoutAlerts: Schema.array({
+      items: Schema.string(),
+      description: "Top urgent SKU stockout or open-order shortfall alerts with exact kg/bags."
+    }),
+    recoveryWarnings: Schema.array({
+      items: Schema.string(),
+      description: "Production batches or SKUs showing recovery loss below 98.5% or notable variance."
+    }),
+    shiftRecommendations: Schema.array({
+      items: Schema.string(),
+      description: "Actionable next-shift production scheduling recommendations naming line remarks (MIXING/CONVEYOR, GRINDING /MIXING, etc.)."
+    })
+  }
+});
+
+let aiInsightModel = null;
+let aiChatModel = null;
+let activeAiChat = null;
+
+function getAiInsightModel() {
+  if (!aiInsightModel) {
+    aiInsightModel = getGenerativeModel(aiBackend, {
+      model: "gemini-3.8-flash",
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: aiInsightSchema
+      }
+    });
+  }
+  return aiInsightModel;
+}
+
+function getAiChatModel() {
+  if (!aiChatModel) {
+    aiChatModel = getGenerativeModel(aiBackend, {
+      model: "gemini-3.8-flash",
+      systemInstruction:
+        "You are the Senior FeedMill Production & Inventory Operations Planner for 10K Agri Feeds – Bulacan Plant. " +
+        "You advise plant supervisors on inventory cover, customer order fulfillment, dispatch velocity, " +
+        "production recovery variance across SAN ROQUE, PANDACAQUI, LA UNION QUAIL FEEDS, and SELECTA lines, " +
+        "and shift scheduling (MIXING/CONVEYOR, GRINDING /MIXING, GRINDING/BLOWER FAN, GRINDING/BLOWER FAN/HAMMERMILL). " +
+        "Be concise, quantitative, practical, and ground every answer in the live Bulacan Plant data snapshot provided. " +
+        "Use kg and bags accurately. Never invent metrics not in the snapshot."
+    });
+  }
+  return aiChatModel;
+}
+
+function buildCurrentAiContext() {
+  const summaries = computeSkuSummaries({
+    skus: state.skus,
+    batches: state.batches,
+    dispatches: state.dispatches,
+    orders: state.orders,
+    reprocessItems: state.reprocessItems,
+    lookbackDays: state.simLookbackDays,
+    globalSafetyBufferPct: state.simBufferPct
+  });
+  const kpis = computeKpis({
+    summaries,
+    orders: state.orders,
+    dispatches: state.dispatches,
+    batches: state.batches,
+    rawMaterials: state.rawMaterials,
+    schedules: state.schedules
+  });
+  return {
+    summaries,
+    kpis,
+    contextText: buildAiPlantContextSnapshot({
+      kpis,
+      summaries,
+      batches: state.batches,
+      schedules: state.schedules,
+      rawMaterials: state.rawMaterials,
+      boms: state.boms
+    })
+  };
+}
+
+async function runAiPlantAnalysis() {
+  if (!state.user || state.aiOps.analyzing) return;
+  const { summaries, contextText } = buildCurrentAiContext();
+  state.aiOps = {
+    ...state.aiOps,
+    analyzing: true,
+    error: ""
+  };
+  render();
+
+  logBreadcrumb({
+    category: "AI Ops",
+    action: "Requested Gemini Plant Analysis",
+    details: `Submitted ${summaries.length} SKUs, ${state.batches.length} batches, ${state.schedules.length} schedules`,
+    screenTab: "AI Ops",
+    entityRef: "AI Analysis",
+    severity: "Info"
+  });
+
+  try {
+    const prompt = `Analyze this live 10K Agri Feeds – Bulacan Plant snapshot and produce a structured operational assessment:\n${contextText}`;
+    const result = await getAiInsightModel().generateContent(prompt);
+    const rawText = result?.response?.text?.() || "";
+    if (!rawText.trim()) throw new Error("Gemini returned an empty response.");
+    const parsed = JSON.parse(rawText);
+    const insight = {
+      executiveSummary: String(parsed.executiveSummary || "Analysis complete."),
+      stockoutAlerts: Array.isArray(parsed.stockoutAlerts) ? parsed.stockoutAlerts.filter(Boolean) : [],
+      recoveryWarnings: Array.isArray(parsed.recoveryWarnings) ? parsed.recoveryWarnings.filter(Boolean) : [],
+      shiftRecommendations: Array.isArray(parsed.shiftRecommendations) ? parsed.shiftRecommendations.filter(Boolean) : []
+    };
+    state.aiOps = {
+      ...state.aiOps,
+      analyzing: false,
+      error: "",
+      insight
+    };
+    logBreadcrumb({
+      category: "AI Ops",
+      action: "Gemini Plant Analysis Completed",
+      details: `${insight.stockoutAlerts.length} stockout alerts • ${insight.shiftRecommendations.length} shift recommendations`,
+      screenTab: "AI Ops",
+      entityRef: "AI Analysis",
+      severity: "Success"
+    });
+  } catch (err) {
+    const msg = err?.message || "Gemini analysis failed.";
+    state.aiOps = {
+      ...state.aiOps,
+      analyzing: false,
+      error: msg
+    };
+    logBreadcrumb({
+      category: "AI Ops",
+      action: "Gemini Plant Analysis Failed",
+      details: msg,
+      screenTab: "AI Ops",
+      entityRef: "AI Analysis",
+      severity: "Error"
+    });
+  }
+  render();
+}
+
+async function sendAiChatMessage(rawPrompt) {
+  const trimmed = String(rawPrompt || "").trim();
+  if (!trimmed || state.aiOps.chatSending || !state.user) return;
+  const userMsgId = makeDocId("msg_u");
+  const botMsgId = makeDocId("msg_a");
+
+  state.aiOps = {
+    ...state.aiOps,
+    draftPrompt: "",
+    chatSending: true,
+    messages: [
+      ...state.aiOps.messages,
+      { id: userMsgId, isUser: true, text: trimmed, isStreaming: false },
+      { id: botMsgId, isUser: false, text: "", isStreaming: true }
+    ]
+  };
+  render();
+
+  logBreadcrumb({
+    category: "AI Ops",
+    action: "Sent AI Operations Prompt",
+    details: trimmed.slice(0, 200),
+    screenTab: "AI Ops",
+    entityRef: "Gemini Chat",
+    severity: "Info"
+  });
+
+  try {
+    if (!activeAiChat) {
+      activeAiChat = getAiChatModel().startChat();
+    }
+    const { contextText } = buildCurrentAiContext();
+    const fullPrompt = `[LIVE BULACAN PLANT SNAPSHOT]\n${contextText}\n\n[OPERATOR QUESTION]\n${trimmed}`;
+    const streamResult = await activeAiChat.sendMessageStream(fullPrompt);
+    let accumulated = "";
+    for await (const chunk of streamResult.stream) {
+      const piece = chunk?.text?.() || "";
+      if (piece) {
+        accumulated += piece;
+        state.aiOps.messages = state.aiOps.messages.map((m) =>
+          m.id === botMsgId ? { ...m, text: accumulated, isStreaming: true } : m
+        );
+        const feedEl = document.getElementById("ai-chat-feed");
+        if (feedEl) {
+          const bubbles = feedEl.querySelectorAll(".ai-bubble");
+          const lastBubble = bubbles[bubbles.length - 1];
+          if (lastBubble) {
+            lastBubble.textContent = `${accumulated} ▌`;
+            feedEl.scrollTop = feedEl.scrollHeight;
+          }
+        }
+      }
+    }
+    if (!accumulated.trim()) {
+      const awaited = await streamResult.response;
+      accumulated = awaited?.text?.() || "";
+    }
+    if (!accumulated.trim()) {
+      throw new Error("Gemini returned an empty response.");
+    }
+    state.aiOps.messages = state.aiOps.messages.map((m) =>
+      m.id === botMsgId ? { ...m, text: accumulated, isStreaming: false } : m
+    );
+    logBreadcrumb({
+      category: "AI Ops",
+      action: "AI Assistant Response Received",
+      details: `Responded (${accumulated.length} chars) to: ${trimmed.slice(0, 80)}`,
+      screenTab: "AI Ops",
+      entityRef: "Gemini Chat",
+      severity: "Success"
+    });
+  } catch (err) {
+    const errText = err?.message || "Failed to contact Gemini AI.";
+    state.aiOps.messages = state.aiOps.messages.map((m) =>
+      m.id === botMsgId
+        ? { ...m, text: `Error contacting Gemini AI: ${errText}`, isStreaming: false }
+        : m
+    );
+    logBreadcrumb({
+      category: "AI Ops",
+      action: "AI Assistant Failed",
+      details: errText,
+      screenTab: "AI Ops",
+      entityRef: "Gemini Chat",
+      severity: "Error"
+    });
+  } finally {
+    state.aiOps.chatSending = false;
+    render();
+    const feedEl = document.getElementById("ai-chat-feed");
+    if (feedEl) feedEl.scrollTop = feedEl.scrollHeight;
+  }
+}
+
+function resetAiChat() {
+  activeAiChat = null;
+  state.aiOps = {
+    ...state.aiOps,
+    messages: [],
+    error: state.aiOps.error
+  };
+  render();
+}
+
 function clearWorkspaceListeners() {
+  clearTimeout(dailyAutoSaveTimer);
   for (const unsub of state.unsubWorkspace) {
     try {
       unsub();
@@ -325,20 +797,31 @@ function subscribeWorkspace(ownerId) {
   state.activeWorkspaceOwnerId = ownerId;
   state.settingsHydrated = false;
   state.plantSettings = null;
+  state.hydratedCollections = new Set();
+  state.savedDailyLogs = [];
+  state.localDailyLogs = readLocalDailyLogs(ownerId);
+  state.workspaceSync.collectionError = "";
+  activeAiChat = null;
   if (state.user) {
     localStorage.setItem(`feedmill_web_ws_${state.user.uid}`, ownerId);
   }
 
   const userRef = doc(db, "users", ownerId);
-  const attach = (subName, setter) => {
+  const attach = (subName, setter, triggerAutoSave = false) => {
     const unsub = onSnapshot(
       collection(userRef, subName),
       (snap) => {
+        state.hydratedCollections.add(subName);
+        state.workspaceSync.collectionError = "";
+        state.workspaceSync.lastSyncTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
         setter(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        if (triggerAutoSave) scheduleAutoSaveDailyLogs();
         render();
       },
       (err) => {
         console.warn(`Snapshot error (${subName}):`, err);
+        state.workspaceSync.collectionError = `${subName}: ${err?.message || "Permission or network error"}`;
+        render();
       }
     );
     state.unsubWorkspace.push(unsub);
@@ -346,16 +829,19 @@ function subscribeWorkspace(ownerId) {
 
   attach("skus", (list) => {
     state.skus = list.sort((a, b) => (a.productName || "").localeCompare(b.productName || ""));
-  });
+  }, true);
   attach("orders", (list) => {
     state.orders = list.sort((a, b) => (b.orderDate || "").localeCompare(a.orderDate || ""));
-  });
+  }, true);
   attach("dispatches", (list) => {
     state.dispatches = list.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
-  });
+  }, true);
   attach("production_batches", (list) => {
     state.batches = list.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
-  });
+  }, true);
+  attach("daily_logs", (list) => {
+    state.savedDailyLogs = list.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  }, true);
   attach("schedules", (list) => {
     state.schedules = list.sort((a, b) => (b.scheduledDate || "").localeCompare(a.scheduledDate || ""));
   });
@@ -391,15 +877,24 @@ function subscribeWorkspace(ownerId) {
       }
       render();
     },
-    (err) => console.warn("Settings snapshot error:", err)
+    (err) => {
+      console.warn("Settings snapshot error:", err);
+    }
   );
   state.unsubWorkspace.push(unsubSettings);
 
   if (state.user && ownerId !== state.user.uid) {
-    const unsubSelf = onSnapshot(doc(userRef, "team_members", state.user.uid), (snap) => {
-      state.myMemberRecord = snap.exists() ? snap.data() : null;
-      render();
-    });
+    const unsubSelf = onSnapshot(
+      doc(userRef, "team_members", state.user.uid),
+      (snap) => {
+        state.myMemberRecord = snap.exists() ? snap.data() : null;
+        render();
+      },
+      (err) => {
+        state.workspaceSync.collectionError = `Membership check: ${err?.message || err}`;
+        render();
+      }
+    );
     state.unsubWorkspace.push(unsubSelf);
   } else {
     state.myMemberRecord = null;
@@ -420,16 +915,42 @@ function subscribeUserInvites(user) {
   state.unsubInvites = onSnapshot(
     q,
     (snap) => {
+      state.workspaceSync.inviteError = "";
       state.myInvites = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const savedWs = state.hadSavedWorkspaceChoice
+        ? localStorage.getItem(`feedmill_web_ws_${user.uid}`) || ""
+        : "";
+      const resolution = resolveWorkspaceSelection({
+        savedWorkspaceId: savedWs,
+        personalUid: user.uid,
+        myInvites: state.myInvites,
+        deepLinkParams
+      });
+      state.pinnedPendingInviteId = resolution.pinnedPendingInvite?.id || "";
+
       const workspaces = getAvailableWorkspaces();
-      if (!workspaces.some((w) => w.workspaceOwnerId === state.activeWorkspaceOwnerId)) {
-        subscribeWorkspace(user.uid);
+      const currentValid = workspaces.some((w) => w.workspaceOwnerId === state.activeWorkspaceOwnerId);
+
+      if (!currentValid) {
+        subscribeWorkspace(resolution.targetWorkspaceId || user.uid);
+      } else if (!state.deepLinkApplied && deepLinkParams.workspaceOwnerId && resolution.targetWorkspaceId === deepLinkParams.workspaceOwnerId) {
+        state.deepLinkApplied = true;
+        if (state.activeWorkspaceOwnerId !== resolution.targetWorkspaceId) {
+          subscribeWorkspace(resolution.targetWorkspaceId);
+          showToast("Switched to linked shared plant workspace.");
+        } else {
+          render();
+        }
+      } else if (!savedWs && resolution.targetWorkspaceId && resolution.targetWorkspaceId !== state.activeWorkspaceOwnerId) {
+        subscribeWorkspace(resolution.targetWorkspaceId);
       } else {
         render();
       }
     },
     (err) => {
       console.warn("Invite listener error:", err);
+      state.workspaceSync.inviteError = err?.message || "Could not load shared workspace invites.";
+      render();
     }
   );
 }
@@ -475,6 +996,7 @@ async function acceptInvite(invite) {
     });
   }
   await batch.commit();
+  state.hadSavedWorkspaceChoice = true;
   showToast(`Joined ${invite.workspaceName || "Bulacan Plant"} as ${resolveRole(invite.role).label}.`);
   subscribeWorkspace(ownerId);
 }
@@ -490,6 +1012,7 @@ async function declineOrLeaveInvite(invite) {
   await batch.commit();
   showToast("Invitation declined.");
   if (state.activeWorkspaceOwnerId === ownerId) {
+    state.hadSavedWorkspaceChoice = true;
     subscribeWorkspace(user.uid);
   }
 }
@@ -1495,12 +2018,20 @@ function render() {
     .join("");
   wsSelect.onchange = () => {
     if (wsSelect.value && wsSelect.value !== state.activeWorkspaceOwnerId) {
+      state.hadSavedWorkspaceChoice = true;
       subscribeWorkspace(wsSelect.value);
     }
   };
 
   document.getElementById("active-role-line").textContent = `Role: ${activeRole.label}`;
   document.getElementById("signed-in-email").textContent = state.user.email || state.user.displayName || "Signed In";
+  const syncLineEl = document.getElementById("sidebar-sync-line");
+  if (syncLineEl) {
+    const isShared = state.activeWorkspaceOwnerId && state.activeWorkspaceOwnerId !== state.user.uid;
+    syncLineEl.textContent = state.workspaceSync.collectionError
+      ? "Sync warning (check Team tab)"
+      : `${isShared ? "Shared live workspace" : "Personal live workspace"}${state.workspaceSync.lastSyncTime ? ` • ${state.workspaceSync.lastSyncTime}` : ""}`;
+  }
 
   const navList = document.getElementById("nav-list");
   navList.innerHTML = TABS.map(
@@ -1569,6 +2100,8 @@ function render() {
   const viewRoot = document.getElementById("view-root");
   if (state.activeTab === "summary") {
     viewRoot.innerHTML = renderSummaryTab(state, summaries, kpis);
+  } else if (state.activeTab === "daily_log") {
+    viewRoot.innerHTML = renderDailyLogTab(state, activeRole);
   } else if (state.activeTab === "inventory") {
     viewRoot.innerHTML = renderInventoryTab(state, summaries, activeRole);
   } else if (state.activeTab === "orders") {
@@ -1587,11 +2120,17 @@ function render() {
     viewRoot.innerHTML = renderCustomersTab(state, activeRole);
   } else if (state.activeTab === "reports") {
     viewRoot.innerHTML = renderReportsTab(state, summaries, activeRole);
+  } else if (state.activeTab === "ai_ops") {
+    viewRoot.innerHTML = renderAiOpsTab(state, summaries, kpis);
   } else if (state.activeTab === "team") {
     viewRoot.innerHTML = renderTeamTab(state, activeRole, {
       isLocal: isLocalOrigin(),
       currentUrl: getCurrentPortalUrl(),
-      portalUrl: getWebOriginBase()
+      portalUrl: getWebOriginBase(),
+      availableWorkspaces: workspaces,
+      workspaceSync: state.workspaceSync,
+      deepLinkParams,
+      pinnedPendingInviteId: state.pinnedPendingInviteId
     });
   } else if (state.activeTab === "history") {
     viewRoot.innerHTML = renderHistoryTab(state, activeRole);
@@ -1932,18 +2471,87 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
     dailyDateSel.onchange = () => { state.selectedDailyLogDate = dailyDateSel.value; render(); };
   }
 
+  const dailyDatePicker = document.getElementById("daily-log-date-picker");
+  if (dailyDatePicker) {
+    dailyDatePicker.onchange = () => {
+      if (dailyDatePicker.value) {
+        state.selectedDailyLogDate = dailyDatePicker.value;
+        render();
+      }
+    };
+  }
+
+  const dailyTodayBtn = document.getElementById("daily-today-btn");
+  if (dailyTodayBtn) {
+    dailyTodayBtn.onclick = () => {
+      state.selectedDailyLogDate = todayIsoDate();
+      render();
+    };
+  }
+
+  const dailyActBtn = document.getElementById("daily-activity-only-toggle");
+  if (dailyActBtn) {
+    dailyActBtn.onclick = () => {
+      state.dailyActivityOnly = !state.dailyActivityOnly;
+      render();
+    };
+  }
+
+  viewRoot.querySelectorAll("[data-daily-section]").forEach((btn) => {
+    btn.onclick = () => {
+      state.dailySectionFilter = btn.dataset.dailySection;
+      render();
+    };
+  });
+
+  viewRoot.querySelectorAll("[data-daily-view]").forEach((btn) => {
+    btn.onclick = () => {
+      state.dailyLogViewMode = btn.dataset.dailyView;
+      render();
+    };
+  });
+
+  viewRoot.querySelectorAll("[data-open-archived-date]").forEach((btn) => {
+    btn.onclick = () => {
+      state.selectedDailyLogDate = btn.dataset.openArchivedDate;
+      render();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    };
+  });
+
+  viewRoot.querySelectorAll("[data-daily-dispatch-sku]").forEach((btn) => {
+    btn.onclick = () => {
+      const target = btn.dataset.dailyDispatchSku;
+      const sku = state.skus.find((s) => s.id === target || s.productName === target);
+      if (sku) openDispatchModal(state, { prefillSku: sku }, modalActions);
+    };
+  });
+
   const getActiveDailyLog = () => {
+    const mergedArchive = [...(state.savedDailyLogs || [])];
+    for (const localRow of state.localDailyLogs || []) {
+      if (localRow?.date && !mergedArchive.some((c) => c.date === localRow.date)) {
+        mergedArchive.push(localRow);
+      }
+    }
     const logs = computeDailyLogs({
       skus: state.skus,
       batches: state.batches,
       dispatches: state.dispatches,
-      orders: state.orders
+      orders: state.orders,
+      savedDailyLogs: mergedArchive
     });
-    const activeDay = state.selectedDailyLogDate && logs.some((l) => l.date === state.selectedDailyLogDate)
-      ? state.selectedDailyLogDate
-      : logs[0]?.date || todayIsoDate();
+    const activeDay = state.selectedDailyLogDate || logs[0]?.date || todayIsoDate();
     return logs.find((l) => l.date === activeDay) || logs[0];
   };
+
+  const dailySaveSnapBtn = document.getElementById("daily-save-snapshot-btn");
+  if (dailySaveSnapBtn) {
+    dailySaveSnapBtn.onclick = () => {
+      const log = getActiveDailyLog();
+      if (log) persistDailyLogSnapshot(log.date, "Manual");
+    };
+  }
 
   const dailyMsgBtn = document.getElementById("daily-send-messenger-btn");
   if (dailyMsgBtn) {
@@ -1958,6 +2566,66 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
     dailyEmailBtn.onclick = () => {
       const log = getActiveDailyLog();
       if (log) openDailyLogEmailModal(log);
+    };
+  }
+
+  const dailyCsvBtn = document.getElementById("daily-export-csv-btn");
+  if (dailyCsvBtn) {
+    dailyCsvBtn.onclick = () => {
+      const log = getActiveDailyLog();
+      if (log) exportDailyLogCsv(log, state.dailySectionFilter || "ALL");
+    };
+  }
+
+  const dailyXlsBtn = document.getElementById("daily-export-xls-btn");
+  if (dailyXlsBtn) {
+    dailyXlsBtn.onclick = () => {
+      const log = getActiveDailyLog();
+      if (log) exportDailyLogXls(log, state.dailySectionFilter || "ALL");
+    };
+  }
+
+  const dailyPdfBtn = document.getElementById("daily-print-pdf-btn");
+  if (dailyPdfBtn) {
+    dailyPdfBtn.onclick = () => {
+      window.print();
+      logBreadcrumb({
+        category: "Reports",
+        action: "Printed Daily Log PDF",
+        details: `${state.selectedDailyLogDate || todayIsoDate()} (${state.dailySectionFilter || "ALL"})`,
+        severity: "Info"
+      });
+    };
+  }
+
+  // AI Ops actions
+  const aiAnalyzeBtn = document.getElementById("ai-analyze-btn");
+  if (aiAnalyzeBtn) {
+    aiAnalyzeBtn.onclick = () => runAiPlantAnalysis();
+  }
+
+  const aiClearBtn = document.getElementById("ai-clear-chat-btn");
+  if (aiClearBtn) {
+    aiClearBtn.onclick = () => resetAiChat();
+  }
+
+  viewRoot.querySelectorAll("[data-ai-quick-prompt]").forEach((btn) => {
+    btn.onclick = () => sendAiChatMessage(btn.dataset.aiQuickPrompt);
+  });
+
+  const aiInputEl = document.getElementById("ai-chat-input");
+  if (aiInputEl) {
+    aiInputEl.oninput = (e) => {
+      state.aiOps.draftPrompt = e.target.value;
+    };
+  }
+
+  const aiFormEl = document.getElementById("ai-chat-form");
+  if (aiFormEl) {
+    aiFormEl.onsubmit = (e) => {
+      e.preventDefault();
+      const val = document.getElementById("ai-chat-input")?.value || state.aiOps.draftPrompt;
+      sendAiChatMessage(val);
     };
   }
 
@@ -2410,6 +3078,45 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
   }
 
   // Team & Access bindings
+  const refreshWsBtn = document.getElementById("refresh-workspaces-btn");
+  if (refreshWsBtn) {
+    refreshWsBtn.onclick = () => {
+      if (state.user) {
+        subscribeUserInvites(state.user);
+        subscribeWorkspace(state.activeWorkspaceOwnerId || state.user.uid);
+        showToast("Refreshed live Firestore sync & shared workspaces.");
+      }
+    };
+  }
+
+  viewRoot.querySelectorAll("[data-switch-workspace]").forEach((btn) => {
+    btn.onclick = () => {
+      const targetId = btn.dataset.switchWorkspace;
+      if (targetId && targetId !== state.activeWorkspaceOwnerId) {
+        state.hadSavedWorkspaceChoice = true;
+        subscribeWorkspace(targetId);
+        showToast("Switched active Bulacan Plant workspace.");
+      }
+    };
+  });
+
+  viewRoot.querySelectorAll("[data-leave-workspace]").forEach((btn) => {
+    btn.onclick = () => {
+      const targetOwnerId = btn.dataset.leaveWorkspace;
+      const inv = state.myInvites.find((i) => i.workspaceOwnerId === targetOwnerId);
+      if (!inv) return;
+      openConfirmModal({
+        title: `Leave Shared Workspace?`,
+        message: `Leave ${inv.workspaceName || "Bulacan Plant"} (${inv.ownerEmail || targetOwnerId})? You will return to your personal workspace until re-invited.`,
+        confirmLabel: "Leave Workspace",
+        danger: true,
+        onConfirm: async () => {
+          await declineOrLeaveInvite(inv);
+        }
+      });
+    };
+  });
+
   const copyWebBtn = document.getElementById("copy-web-url-btn");
   if (copyWebBtn) {
     copyWebBtn.onclick = async () => {
@@ -2574,10 +3281,14 @@ onAuthStateChanged(auth, (user) => {
   if (!user) {
     clearWorkspaceListeners();
     if (state.unsubInvites) state.unsubInvites();
+    state.hadSavedWorkspaceChoice = false;
+    state.deepLinkApplied = false;
     render();
     return;
   }
-  const savedWs = localStorage.getItem(`feedmill_web_ws_${user.uid}`) || user.uid;
+  const rawSavedWs = localStorage.getItem(`feedmill_web_ws_${user.uid}`) || "";
+  state.hadSavedWorkspaceChoice = Boolean(rawSavedWs);
+  const savedWs = rawSavedWs || user.uid;
   subscribeWorkspace(savedWs);
   subscribeUserInvites(user);
   render();

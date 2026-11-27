@@ -530,7 +530,38 @@ data class DailyPlantLog(
     val ordersEditedCount: Int,
     val ordersPlacedCount: Int,
     val ordersDueCount: Int,
-    val linkedDispatchOrdersCount: Int
+    val linkedDispatchOrdersCount: Int,
+    val totalProducedDayBags: Long = 0L,
+    val totalDispatchedDayBags: Long = 0L,
+    val totalReturnedDayKg: Double = 0.0
+)
+
+@Keep
+@IgnoreExtraProperties
+data class DailyLogRecord(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val date: String = "",
+    val totalClosingStockKg: Double = 0.0,
+    val totalClosingBags: Double = 0.0,
+    val totalProducedDayKg: Double = 0.0,
+    val totalProducedDayBags: Long = 0L,
+    val totalDispatchedDayKg: Double = 0.0,
+    val totalDispatchedDayBags: Long = 0L,
+    val totalOpenOrdersSnapshotKg: Double = 0.0,
+    val ordersCount: Long = 0L,
+    val ordersPlacedCount: Long = 0L,
+    val ordersDueCount: Long = 0L,
+    val skusCount: Long = 0L,
+    val skusEditedCount: Long = 0L,
+    val snapshotHash: String = "",
+    val saveMode: String = "Auto",
+    val savedByEmail: String = "",
+    val savedTimeLabel: String = "",
+    val skuRows: List<Map<String, Any>> = emptyList(),
+    val orderRows: List<Map<String, Any>> = emptyList(),
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
 enum class BreadcrumbActor(val label: String) {

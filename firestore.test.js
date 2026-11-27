@@ -1369,3 +1369,119 @@ test("Shared multi-user workspace: invites, role-based permissions (Admin, Opera
   await assertFails(bobDb.collection(`users/${ALICE_UID}/orders`).get());
 });
 
+test("daily_logs rules enforce date docId, schema keys, and workspace role permissions", async () => {
+  const CAROL_UID = "carol_bulacan_3";
+  const ts = new Date(Date.now() - 1000);
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@10kfeeds.ph", email_verified: true }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: "bob@10kfeeds.ph", email_verified: true }).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID, { email: "carol@10kfeeds.ph", email_verified: true }).firestore();
+  const anonDb = testEnv.unauthenticatedContext().firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection(`users/${ALICE_UID}/team_members`).doc(BOB_UID).set({
+      userId: BOB_UID,
+      workspaceOwnerId: ALICE_UID,
+      inviteId: "inv_alice_bob_dl",
+      email: "bob@10kfeeds.ph",
+      displayName: "Bob Operator",
+      role: "Operator",
+      invitedByEmail: "alice@10kfeeds.ph",
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    await db.collection(`users/${ALICE_UID}/team_members`).doc(CAROL_UID).set({
+      userId: CAROL_UID,
+      workspaceOwnerId: ALICE_UID,
+      inviteId: "inv_alice_carol_dl",
+      email: "carol@10kfeeds.ph",
+      displayName: "Carol Viewer",
+      role: "Viewer",
+      invitedByEmail: "alice@10kfeeds.ph",
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  });
+
+  const validDailyLog = {
+    userId: ALICE_UID,
+    date: "2026-11-27",
+    totalClosingStockKg: 4250,
+    totalClosingBags: 85,
+    totalProducedDayKg: 1000,
+    totalProducedDayBags: 20,
+    totalDispatchedDayKg: 500,
+    totalDispatchedDayBags: 10,
+    totalOpenOrdersSnapshotKg: 750,
+    ordersCount: 2,
+    ordersPlacedCount: 1,
+    ordersDueCount: 1,
+    skusCount: 5,
+    skusEditedCount: 2,
+    snapshotHash: "2026-11-27|4250|1000|500|750|2",
+    saveMode: "Auto",
+    savedByEmail: "alice@10kfeeds.ph",
+    savedTimeLabel: "08:30:00",
+    skuRows: [
+      {
+        productName: "PM HOG STARTER",
+        section: "SAN ROQUE",
+        closingStockKg: 4250,
+        closingBags: 85,
+        producedDayKg: 1000,
+        producedDayBags: 20,
+        dispatchedDayKg: 500,
+        dispatchedDayBags: 10,
+        openOrdersSnapshotKg: 750,
+        editedOnDay: true,
+      },
+    ],
+    orderRows: [
+      {
+        orderCode: "PO-2611-01",
+        customer: "San Rafael Piggery",
+        productName: "PM HOG STARTER",
+        totalWeightKg: 750,
+        dispatchedWeightKg: 0,
+        dispatchedOnDayKg: 0,
+        status: "Open",
+      },
+    ],
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  // Unauthenticated cannot read or write
+  await assertFails(anonDb.collection(`users/${ALICE_UID}/daily_logs`).get());
+  await assertFails(anonDb.collection(`users/${ALICE_UID}/daily_logs`).doc("2026-11-27").set(validDailyLog));
+
+  // Bad docId or mismatched date denied
+  await assertFails(aliceDb.collection(`users/${ALICE_UID}/daily_logs`).doc("bad_doc").set(validDailyLog));
+  await assertFails(
+    aliceDb.collection(`users/${ALICE_UID}/daily_logs`).doc("2026-11-28").set(validDailyLog)
+  );
+
+  // Viewer cannot create
+  await assertFails(carolDb.collection(`users/${ALICE_UID}/daily_logs`).doc("2026-11-27").set(validDailyLog));
+
+  // Owner can create, Viewer can read, Operator can update
+  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/daily_logs`).doc("2026-11-27").set(validDailyLog));
+  await assertSucceeds(carolDb.collection(`users/${ALICE_UID}/daily_logs`).get());
+  await assertSucceeds(carolDb.collection(`users/${ALICE_UID}/daily_logs`).doc("2026-11-27").get());
+  await assertSucceeds(
+    bobDb.collection(`users/${ALICE_UID}/daily_logs`).doc("2026-11-27").update({
+      totalDispatchedDayKg: 600,
+      totalDispatchedDayBags: 12,
+      snapshotHash: "2026-11-27|4150|1000|600|750|2",
+      saveMode: "Manual",
+      savedByEmail: "bob@10kfeeds.ph",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Operator cannot delete, Owner/Admin can delete
+  await assertFails(bobDb.collection(`users/${ALICE_UID}/daily_logs`).doc("2026-11-27").delete());
+  await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/daily_logs`).doc("2026-11-27").delete());
+});
+
+

@@ -122,13 +122,14 @@ fun DailyLogScreen(
     val context = LocalContext.current
     val todayStr = remember { OperationsCalculator.todayIsoDate() }
 
-    val dailyLogs = remember(state.skus, state.batches, state.dispatches, state.orders, todayStr) {
+    val dailyLogs = remember(state.skus, state.batches, state.dispatches, state.orders, state.savedDailyLogs, todayStr) {
         OperationsCalculator.computeDailyLogs(
             skus = state.skus,
             batches = state.batches,
             dispatches = state.dispatches,
             orders = state.orders,
-            todayIso = todayStr
+            todayIso = todayStr,
+            extraDates = state.savedDailyLogs.map { it.date }
         )
     }
 

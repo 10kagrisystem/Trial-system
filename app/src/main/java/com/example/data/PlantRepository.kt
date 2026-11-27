@@ -11,6 +11,8 @@ import com.example.model.BreadcrumbEntry
 import com.example.model.BreadcrumbSeverity
 import com.example.model.CustomerEntity
 import com.example.model.CustomerOrder
+import com.example.model.DailyLogRecord
+import com.example.model.DailyPlantLog
 import com.example.model.DispatchRecord
 import com.example.model.DispatchStatus
 import com.example.model.FeedBomEntity
@@ -187,6 +189,14 @@ class PlantRepository(
                         compareByDescending<BreadcrumbEntry> { it.timestampMillis }
                             .thenByDescending { it.createdAt?.seconds ?: 0L }
                     )
+            }
+
+    fun observeDailyLogs(userId: String): Flow<List<DailyLogRecord>> =
+        userDoc(userId).collection("daily_logs")
+            .snapshots()
+            .map { snap ->
+                snap.toObjects(DailyLogRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedByDescending { it.date }
             }
 
     suspend fun ensureSeededOctober2026(userId: String): Result<Unit> {
@@ -3097,6 +3107,94 @@ class PlantRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun upsertDailyLogSnapshot(
+        userId: String,
+        dayLog: DailyPlantLog,
+        snapshotHash: String,
+        saveMode: String = "Auto",
+        savedByEmail: String = "",
+        savedTimeLabel: String = ""
+    ): Result<Unit> {
+        val logDate = dayLog.date.trim()
+        val path = "users/$userId/daily_logs/$logDate"
+        return try {
+            val uid = requireUid(userId)
+            val dateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+            require(dateRegex.matches(logDate)) { "Daily log date must be YYYY-MM-DD" }
+            val resolvedMode = if (saveMode == "Manual") "Manual" else "Auto"
+            val skuRowsPayload = dayLog.skuRows.take(200).map { r ->
+                mapOf(
+                    "productName" to r.sku.productName.trim().take(120),
+                    "section" to r.sku.section.trim().take(60),
+                    "closingStockKg" to kotlin.math.round(r.closingStockKg.coerceAtLeast(0.0) * 100.0) / 100.0,
+                    "closingBags" to kotlin.math.round(r.closingBags.coerceAtLeast(0.0) * 100.0) / 100.0,
+                    "producedDayKg" to kotlin.math.round(r.producedDayKg.coerceAtLeast(0.0) * 100.0) / 100.0,
+                    "producedDayBags" to r.producedDayBags.coerceAtLeast(0L),
+                    "dispatchedDayKg" to kotlin.math.round(r.dispatchedDayKg.coerceAtLeast(0.0) * 100.0) / 100.0,
+                    "dispatchedDayBags" to r.dispatchedDayBags.coerceAtLeast(0L),
+                    "returnedDayKg" to kotlin.math.round(r.returnedDayKg.coerceAtLeast(0.0) * 100.0) / 100.0,
+                    "openOrdersSnapshotKg" to kotlin.math.round(r.openOrdersSnapshotKg.coerceAtLeast(0.0) * 100.0) / 100.0,
+                    "editedOnDay" to r.editedOnDay,
+                    "editedTimeLabel" to r.editedTimeLabel.trim().take(32)
+                )
+            }
+            val orderRowsPayload = dayLog.orderRows.take(200).map { r ->
+                mapOf(
+                    "orderCode" to r.order.orderCode.trim().take(40),
+                    "customer" to r.order.customer.trim().take(120),
+                    "productName" to r.order.productName.trim().take(120),
+                    "orderedBags" to r.order.orderedBags.coerceAtLeast(0L),
+                    "totalWeightKg" to kotlin.math.round(r.order.totalWeightKg.coerceAtLeast(0.0) * 100.0) / 100.0,
+                    "dispatchedOnDayKg" to kotlin.math.round(r.dispatchedOnDayKg.coerceAtLeast(0.0) * 100.0) / 100.0,
+                    "dispatchedOnDayBags" to r.dispatchedOnDayBags.coerceAtLeast(0L),
+                    "status" to r.order.status.trim().take(40),
+                    "placedOnDay" to r.placedOnDay,
+                    "dueOnDay" to r.dueOnDay,
+                    "editedOnDay" to r.editedOnDay
+                )
+            }
+            val mutableFields = mapOf(
+                "totalClosingStockKg" to (kotlin.math.round(dayLog.totalClosingStockKg.coerceIn(0.0, 50_000_000.0) * 100.0) / 100.0),
+                "totalClosingBags" to (kotlin.math.round(dayLog.totalClosingBags.coerceIn(0.0, 5_000_000.0) * 100.0) / 100.0),
+                "totalProducedDayKg" to (kotlin.math.round(dayLog.totalProducedDayKg.coerceIn(0.0, 50_000_000.0) * 100.0) / 100.0),
+                "totalProducedDayBags" to dayLog.totalProducedDayBags.coerceIn(0L, 5_000_000L),
+                "totalDispatchedDayKg" to (kotlin.math.round(dayLog.totalDispatchedDayKg.coerceIn(0.0, 50_000_000.0) * 100.0) / 100.0),
+                "totalDispatchedDayBags" to dayLog.totalDispatchedDayBags.coerceIn(0L, 5_000_000L),
+                "totalOpenOrdersSnapshotKg" to (kotlin.math.round(dayLog.totalOpenOrdersSnapshotKg.coerceIn(0.0, 50_000_000.0) * 100.0) / 100.0),
+                "ordersCount" to dayLog.orderRows.size.toLong().coerceIn(0L, 100_000L),
+                "ordersPlacedCount" to dayLog.ordersPlacedCount.toLong().coerceIn(0L, 100_000L),
+                "ordersDueCount" to dayLog.ordersDueCount.toLong().coerceIn(0L, 100_000L),
+                "skusCount" to dayLog.skuRows.size.toLong().coerceIn(0L, 10_000L),
+                "skusEditedCount" to dayLog.skusEditedCount.toLong().coerceIn(0L, 10_000L),
+                "snapshotHash" to snapshotHash.ifBlank { "dl_0" }.take(128),
+                "saveMode" to resolvedMode,
+                "savedByEmail" to savedByEmail.trim().take(160),
+                "savedTimeLabel" to savedTimeLabel.trim().take(32),
+                "skuRows" to skuRowsPayload,
+                "orderRows" to orderRowsPayload,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val docRef = userDoc(uid).collection("daily_logs").document(logDate)
+            val existing = docRef.get().await()
+            if (existing.exists()) {
+                docRef.update(mutableFields).await()
+            } else {
+                val createMap = mutableFields.toMutableMap().apply {
+                    put("userId", uid)
+                    put("date", logDate)
+                    put("createdAt", FieldValue.serverTimestamp())
+                }
+                docRef.set(createMap).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
             Result.failure(e)
         }
     }

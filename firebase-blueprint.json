@@ -315,6 +315,36 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "workspaceOwnerId", "inviteId", "email", "displayName", "role", "invitedByEmail", "createdAt", "updatedAt"]
+    },
+    "DailyLogSnapshot": {
+      "title": "DailyLogSnapshot",
+      "description": "Auto-saved daily closing inventory, production, dispatch, and order record snapshot per calendar date.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "date": { "type": "string", "description": "YYYY-MM-DD" },
+        "totalClosingStockKg": { "type": "number" },
+        "totalClosingBags": { "type": "number" },
+        "totalProducedDayKg": { "type": "number" },
+        "totalProducedDayBags": { "type": "integer" },
+        "totalDispatchedDayKg": { "type": "number" },
+        "totalDispatchedDayBags": { "type": "integer" },
+        "totalOpenOrdersSnapshotKg": { "type": "number" },
+        "ordersCount": { "type": "integer" },
+        "ordersPlacedCount": { "type": "integer" },
+        "ordersDueCount": { "type": "integer" },
+        "skusCount": { "type": "integer" },
+        "skusEditedCount": { "type": "integer" },
+        "snapshotHash": { "type": "string" },
+        "saveMode": { "type": "string", "enum": ["Auto", "Manual"] },
+        "savedByEmail": { "type": "string" },
+        "savedTimeLabel": { "type": "string" },
+        "skuRows": { "type": "array", "items": { "type": "object" } },
+        "orderRows": { "type": "array", "items": { "type": "object" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "date", "totalClosingStockKg", "totalClosingBags", "totalProducedDayKg", "totalProducedDayBags", "totalDispatchedDayKg", "totalDispatchedDayBags", "totalOpenOrdersSnapshotKg", "ordersCount", "ordersPlacedCount", "ordersDueCount", "skusCount", "skusEditedCount", "snapshotHash", "saveMode", "savedByEmail", "savedTimeLabel", "skuRows", "orderRows", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -373,6 +403,10 @@
     "/users/{userId}/reprocess_items/{reprocessId}": {
       "schema": { "$ref": "#/entities/ReprocessItem" },
       "description": "User-scoped returned products awaiting reprocessing or flagged back to inventory."
+    },
+    "/users/{userId}/daily_logs/{logDate}": {
+      "schema": { "$ref": "#/entities/DailyLogSnapshot" },
+      "description": "Auto-saved daily plant stock, production, dispatch, and order records keyed by ISO date."
     }
   }
 }
