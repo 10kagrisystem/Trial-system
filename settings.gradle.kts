@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "FeedMill Ops"
+rootProject.name = "10K Agri Ops"
 
 include(":app")

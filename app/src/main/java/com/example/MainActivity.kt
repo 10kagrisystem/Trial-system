@@ -13,6 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -140,8 +141,10 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -969,55 +972,74 @@ fun MainOpsShell(
                 topBar = {
                     TopAppBar(
                         title = {
-                            Column {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    color = Color.White.copy(alpha = 0.94f),
+                                    shape = RoundedCornerShape(8.dp)
                                 ) {
-                                    Text(
-                                        text = "FeedMill Ops • Bulacan Plant",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
+                                    Image(
+                                        painter = painterResource(id = R.drawable.logo_10k),
+                                        contentDescription = "10K Agri Ops logo",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                                            .height(24.dp)
+                                            .widthIn(max = 56.dp)
                                     )
-                                    Surface(
-                                        onClick = { navigateToTab(OpsTab.TEAM, "Top Bar Role Chip") },
-                                        color = Color.White.copy(alpha = 0.18f),
-                                        shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier.testTag("topbar_workspace_role_chip")
+                                }
+                                Column(modifier = Modifier.weight(1f, fill = false)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        Text(
+                                            text = "10K Agri Ops • All Plants",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Surface(
+                                            onClick = { navigateToTab(OpsTab.TEAM, "Top Bar Role Chip") },
+                                            color = Color.White.copy(alpha = 0.18f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.testTag("topbar_workspace_role_chip")
                                         ) {
-                                            Text(
-                                                text = buildString {
-                                                    if (!viewModel.isWorkspaceOwner) append("Shared • ")
-                                                    append(userRole.label)
-                                                    if (pendingInvitesForMe.isNotEmpty()) {
-                                                        append(" • ${pendingInvitesForMe.size} Invite")
-                                                    }
-                                                },
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                                color = Color.White,
-                                                maxLines = 1
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = buildString {
+                                                        if (!viewModel.isWorkspaceOwner) append("Shared • ")
+                                                        append(userRole.label)
+                                                        if (pendingInvitesForMe.isNotEmpty()) {
+                                                            append(" • ${pendingInvitesForMe.size} Invite")
+                                                        }
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = Color.White,
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                     }
+                                    Text(
+                                        text = if (isDesktopLayout) {
+                                            "10K Agri Ops • All Plants Desktop • $userEmail"
+                                        } else {
+                                            "${currentTab.label} • $userEmail"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = Color.White.copy(alpha = 0.85f)
+                                    )
                                 }
-                                Text(
-                                    text = if (isDesktopLayout) {
-                                        "10K Agri Feeds • Desktop Workspace • $userEmail"
-                                    } else {
-                                        "${currentTab.label} • $userEmail"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    color = Color.White.copy(alpha = 0.85f)
-                                )
                             }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(

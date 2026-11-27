@@ -98,8 +98,8 @@ import com.example.ui.theme.SlateTeal
 import com.example.ui.theme.StatusInProgress
 
 private const val GMAIL_PACKAGE = "com.google.android.gm"
-const val APP_SHARED_WEB_URL = "https://ais-pre-2k6iew2ypwev3yt7m6gfru-687226281361.asia-southeast1.run.app"
-const val WEB_PORTAL_URL = "https://gen-lang-client-0293694787.web.app"
+const val APP_SHARED_WEB_URL = "https://ais-pre-4baqiv2qgnjyk7owm7adlt-570606372886.asia-southeast1.run.app"
+const val WEB_PORTAL_URL = "https://gen-lang-client-0966719090.web.app"
 
 enum class InviteDeliveryMode(
     val title: String,
@@ -111,7 +111,7 @@ enum class InviteDeliveryMode(
     ),
     GOOGLE_ONLY(
         title = "Send to Google Account Only",
-        subtitle = "Auto-sends invite directly to their Google account in FeedMill Ops without opening an email app."
+        subtitle = "Auto-sends invite directly to their Google account in 10K Agri Ops without opening an email app."
     )
 }
 
@@ -178,11 +178,11 @@ fun buildWorkspaceInviteEmailContent(
         role = role,
         inviteId = inviteId
     )
-    val subject = "Invitation to join $workspaceName (FeedMill Ops) as ${role.label}"
+    val subject = "Invitation to join $workspaceName (10K Agri Ops) as ${role.label}"
     val body = buildString {
         appendLine("Hi $greetingName,")
         appendLine()
-        appendLine("$inviter invited you to collaborate on the $workspaceName workspace in FeedMill Ops.")
+        appendLine("$inviter invited you to collaborate on the $workspaceName workspace in 10K Agri Ops.")
         if (note.isNotEmpty()) {
             appendLine()
             appendLine("Note: $note")
@@ -195,7 +195,7 @@ fun buildWorkspaceInviteEmailContent(
         appendLine(inviteLink)
         appendLine()
         appendLine("How to accept your invite:")
-        appendLine("1. Tap the invite link above (or open the FeedMill Ops app).")
+        appendLine("1. Tap the invite link above (or open the 10K Agri Ops app).")
         appendLine("2. Sign in with Google using this exact email: $cleanRecipient")
         appendLine("3. Tap \"Accept & Switch\" on the invitation banner (or go to More -> Team).")
     }.trim()
@@ -504,7 +504,7 @@ fun TeamAccessScreen(
                                 }
                             }
                             Text(
-                                text = "Google account access (${draft.role.label}) is live in FeedMill Ops. Compose a Gmail/email anytime to notify them.",
+                                text = "Google account access (${draft.role.label}) is live in 10K Agri Ops. Compose a Gmail/email anytime to notify them.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -545,7 +545,7 @@ fun TeamAccessScreen(
                                         )
                                         val copied = copyReportTextToClipboard(
                                             context,
-                                            "FeedMill Ops Invite Link",
+                                            "10K Agri Ops Invite Link",
                                             inviteLink
                                         )
                                         onShowMessage(
@@ -952,7 +952,7 @@ fun TeamAccessScreen(
                             )
                         }
                         Text(
-                            text = "Open FeedMill Ops in any computer browser synced live with this Bulacan Plant database. Use the AI Studio web link right now, or publish the dedicated Firebase Hosting web app once with: firebase deploy --only hosting",
+                            text = "Open 10K Agri Ops in any computer browser synced live with this All Plants database. Use the AI Studio web link right now, or publish the dedicated Firebase Hosting web app once with: firebase deploy --only hosting",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -989,7 +989,7 @@ fun TeamAccessScreen(
                                         }
                                         context.startActivity(browserIntent)
                                     } catch (_: Exception) {
-                                        val copied = copyReportTextToClipboard(context, "FeedMill Ops Computer Link", APP_SHARED_WEB_URL)
+                                        val copied = copyReportTextToClipboard(context, "10K Agri Ops Computer Link", APP_SHARED_WEB_URL)
                                         onShowMessage(if (copied) "Computer link copied to clipboard." else "Unable to open browser.")
                                     }
                                 },
@@ -1004,7 +1004,7 @@ fun TeamAccessScreen(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    val copied = copyReportTextToClipboard(context, "FeedMill Ops Website URL", WEB_PORTAL_URL)
+                                    val copied = copyReportTextToClipboard(context, "10K Agri Ops Website URL", WEB_PORTAL_URL)
                                     onShowMessage(if (copied) "Website Portal URL copied: $WEB_PORTAL_URL" else "Unable to copy URL.")
                                 },
                                 shape = RoundedCornerShape(10.dp),

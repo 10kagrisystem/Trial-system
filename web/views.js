@@ -1389,7 +1389,7 @@ export function renderTeamTab(state, activeRole, { isLocal, currentUrl, portalUr
         <button id="copy-web-url-btn" class="btn btn-sm">${isLocal ? "Copy Active Local URL" : "Copy Website URL"}</button>
       </div>
       <div style="font-size:13px; color:var(--muted); line-height:1.5;">
-        This web app connects directly to Firebase project <strong>gen-lang-client-0293694787</strong> and the live Bulacan Plant Firestore database, syncing in real time with your Android app.
+        This web app connects directly to Firebase project <strong>gen-lang-client-0966719090</strong> and the live All Plants Firestore database, syncing in real time with your Android app.
       </div>
       <div style="font-size:12px; background:var(--surface-alt); border:1px solid var(--border); border-radius:10px; padding:10px 12px; word-break:break-all; display:grid; gap:6px;">
         <div><strong>${isLocal ? "Active Local Portal URL:" : "Portal URL:"}</strong> <span>${escapeHtml(currentUrl)}</span></div>

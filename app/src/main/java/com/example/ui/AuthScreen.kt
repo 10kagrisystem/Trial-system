@@ -116,7 +116,7 @@ fun AuthScreen(
                     ) {
                         Image(
                             painter = painterResource(id = R.drawable.img_plant_hero_1795156367931),
-                            contentDescription = "10K Agri Feeds Bulacan Plant illustration",
+                            contentDescription = "10K Agri Ops All Plants illustration",
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Crop
                         )
@@ -129,6 +129,23 @@ fun AuthScreen(
                                     )
                                 )
                         )
+                        Surface(
+                            color = Color.White.copy(alpha = 0.94f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(14.dp)
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.logo_10k),
+                                contentDescription = "10K Agri Ops logo",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .height(28.dp)
+                                    .widthIn(max = 68.dp)
+                            )
+                        }
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
@@ -139,7 +156,7 @@ fun AuthScreen(
                                 shape = RoundedCornerShape(6.dp)
                             ) {
                                 Text(
-                                    text = "10K AGRI FEEDS • BULACAN PLANT",
+                                    text = "10K AGRI OPS • ALL PLANTS",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = ForestEmeraldDark,
                                     fontWeight = FontWeight.Bold,
@@ -148,7 +165,7 @@ fun AuthScreen(
                             }
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "FeedMill Ops & Inventory",
+                                text = "10K Agri Ops & Inventory",
                                 style = MaterialTheme.typography.headlineMedium,
                                 color = Color.White
                             )
@@ -160,7 +177,7 @@ fun AuthScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
-                            text = "Real-time Bulacan Plant control room synced to Cloud Firestore with Gemini AI planning.",
+                            text = "Real-time All Plants control room synced to Cloud Firestore with Gemini AI planning.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

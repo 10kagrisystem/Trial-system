@@ -20,7 +20,7 @@ function roleSummary(role) {
   }
 }
 
-const APP_SHARED_WEB_URL = "https://ais-pre-2k6iew2ypwev3yt7m6gfru-687226281361.asia-southeast1.run.app";
+const APP_SHARED_WEB_URL = "https://ais-pre-4baqiv2qgnjyk7owm7adlt-570606372886.asia-southeast1.run.app";
 
 function buildInviteLink({ inviteId = "", workspaceOwnerId = "", recipientEmail = "", role = "Viewer" }) {
   const params = new URLSearchParams();
@@ -42,11 +42,11 @@ function buildInviteEmailPayload(invite, inviteId = "") {
   const permissions = roleSummary(role);
   const inviteLink = buildInviteLink({ inviteId, workspaceOwnerId, recipientEmail, role });
 
-  const subject = `Invitation to join ${workspaceName} (FeedMill Ops) as ${role}`;
+  const subject = `Invitation to join ${workspaceName} (10K Agri Ops) as ${role}`;
   const text = [
     `Hi ${recipientName},`,
     "",
-    `${inviterEmail} invited you to collaborate on the ${workspaceName} workspace in FeedMill Ops.`,
+    `${inviterEmail} invited you to collaborate on the ${workspaceName} workspace in 10K Agri Ops.`,
     "",
     `Assigned Role: ${role}`,
     `Permissions: ${permissions}`,
@@ -55,7 +55,7 @@ function buildInviteEmailPayload(invite, inviteId = "") {
     inviteLink,
     "",
     "How to join:",
-    "1. Tap the invite link above (or open the FeedMill Ops Android app).",
+    "1. Tap the invite link above (or open the 10K Agri Ops Android app).",
     `2. Sign in with Google using this email address: ${recipientEmail}`,
     '3. Tap "Accept & Switch" on the pending invitation banner (or go to More -> Team).'
   ].join("\n");
@@ -65,7 +65,7 @@ function buildInviteEmailPayload(invite, inviteId = "") {
       <h2 style="margin: 0 0 12px; color: #164e36;">You're invited to ${escapeHtml(workspaceName)}</h2>
       <p style="margin: 0 0 16px; line-height: 1.5;">Hi ${escapeHtml(recipientName)},</p>
       <p style="margin: 0 0 16px; line-height: 1.5;">
-        <strong>${escapeHtml(inviterEmail)}</strong> invited you to collaborate in <strong>FeedMill Ops</strong>.
+        <strong>${escapeHtml(inviterEmail)}</strong> invited you to collaborate in <strong>10K Agri Ops</strong>.
       </p>
       <div style="background: #f2f7f4; border-left: 4px solid #164e36; padding: 12px 16px; border-radius: 6px; margin-bottom: 18px;">
         <div style="font-weight: 700; margin-bottom: 4px;">Role: ${escapeHtml(role)}</div>
@@ -79,7 +79,7 @@ function buildInviteEmailPayload(invite, inviteId = "") {
       </p>
       <p style="font-weight: 600; margin: 0 0 8px;">How to accept:</p>
       <ol style="margin: 0 0 18px; padding-left: 20px; line-height: 1.6;">
-        <li>Tap <strong>Accept &amp; Join Workspace</strong> above (or open the <strong>FeedMill Ops</strong> Android app).</li>
+        <li>Tap <strong>Accept &amp; Join Workspace</strong> above (or open the <strong>10K Agri Ops</strong> Android app).</li>
         <li>Sign in with Google using <strong>${escapeHtml(recipientEmail)}</strong>.</li>
         <li>Tap <strong>Accept &amp; Switch</strong> on the invitation banner (or open <strong>More &rarr; Team</strong>).</li>
       </ol>

@@ -91,7 +91,7 @@ test("buildInviteEmailPayload and buildGmailWebComposeUrl include web portal inv
     workspaceOwnerId: "owner_1",
     inviteId: "inv_1"
   });
-  assert.match(payload.body, /https:\/\/gen-lang-client-0293694787\.web\.app\/\?action=team_invite/);
+  assert.match(payload.body, /https:\/\/gen-lang-client-0966719090\.web\.app\/\?action=team_invite/);
   const gmailUrl = buildGmailWebComposeUrl({
     to: "op@10kfeeds.ph",
     subject: payload.subject,

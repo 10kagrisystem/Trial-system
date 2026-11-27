@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">FeedMill Ops</string>
+    <string name="app_name">10K Agri Ops</string>
     <string name="messenger_action_label">Messenger</string>
     <string name="messenger_send_title">Send Report to Messenger</string>
     <string name="messenger_send_confirm">Send to Messenger</string>
