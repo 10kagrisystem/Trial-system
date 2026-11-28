@@ -2,8 +2,10 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/11.10.0/fireba
 import {
   GoogleAuthProvider,
   getAuth,
+  getRedirectResult,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js";
 import {
@@ -11,6 +13,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   getFirestore,
   onSnapshot,
   query,
@@ -21,18 +24,15 @@ import {
   writeBatch
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
 import {
-  GoogleAIBackend,
-  Schema,
-  getAI,
-  getGenerativeModel
-} from "https://www.gstatic.com/firebasejs/11.10.0/firebase-ai.js";
-import {
   FIREBASE_CONFIG,
   FIRESTORE_DATABASE_ID,
   FIRESTORE_PROJECT_ID,
   HOSTED_WEB_URL,
+  LEGACY_WORKSPACE_STORAGE_PREFIX,
   PLANT_SECTIONS,
   REPORT_SECTION_OPTIONS,
+  TOTAL_WORKSPACE_COLLECTIONS,
+  WORKSPACE_EXPLICIT_STORAGE_PREFIX,
   availableDailyLogSections,
   availablePlantSections,
   buildAiPlantContextSnapshot,
@@ -75,17 +75,26 @@ import {
   buildSkuCreatePayload,
   buildSkuUpdatePayload,
   buildWebInviteLink,
+  buildWorkspaceInviteCode,
   buildWorkspaceInvitePayload,
   computeDailyLogFingerprint,
   computeDailyLogs,
+  computeHeaderSyncStatus,
   computeKpis,
   computeRawMaterialForecasts,
   computeSkuSummaries,
   effectiveDispatchWeightKg,
+  extractPlantFromWorkspaceName,
+  findMatchingInviteByCodeOrLink,
+  formatPlantWorkspaceName,
+  generatePendingInvitePass,
+  getWorkspaceSyncErrorSummary,
   makeDocId,
   missingCatalogEntities,
+  normalizePlantSectionTarget,
   parseBulkBatchRows,
   parseInviteQueryParams,
+  readExplicitWorkspaceChoice,
   resolveRole,
   resolveWorkspaceSelection,
   resolvedDispatchStatus,
@@ -135,7 +144,6 @@ import {
 const firebaseApp = initializeApp(FIREBASE_CONFIG);
 const auth = getAuth(firebaseApp);
 const db = getFirestore(firebaseApp, FIRESTORE_DATABASE_ID);
-const aiBackend = getAI(firebaseApp, { backend: new GoogleAIBackend() });
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
 
@@ -182,10 +190,13 @@ const state = {
   hadSavedWorkspaceChoice: false,
   workspaceSync: {
     inviteError: "",
-    collectionError: "",
+    membershipError: "",
+    collectionErrors: {},
     lastSyncTime: ""
   },
   pinnedPendingInviteId: "",
+  generatedPendingInvite: null,
+  lastSharedWorkspaceId: "",
   deepLinkApplied: false,
   updatingAccessKeys: new Set(),
   unsubInvites: null,
@@ -307,6 +318,13 @@ function getAvailableWorkspaces() {
 
 function getPendingInvitesForMe() {
   return state.myInvites.filter((inv) => inv.status === "Pending" && inv.workspaceOwnerId);
+}
+
+function setActivePlantFilter(nextSection) {
+  const normalized = PLANT_SECTIONS.includes(nextSection) ? nextSection : "ALL";
+  state.sectionFilter = normalized;
+  state.dailySectionFilter = normalized;
+  state.reportSectionFilter = normalized;
 }
 
 async function logBreadcrumb({ category, action, details = "", entityRef = "", severity = "Info", screenTab = "" }) {
@@ -528,33 +546,49 @@ setInterval(() => {
   }
 }, 60_000);
 
-// Firebase AI Logic (Gemini 3.8 Flash)
-const aiInsightSchema = Schema.object({
-  properties: {
-    executiveSummary: Schema.string({
-      description: "2-3 sentence operational summary of Bulacan Plant inventory, recovery, and dispatch health."
-    }),
-    stockoutAlerts: Schema.array({
-      items: Schema.string(),
-      description: "Top urgent SKU stockout or open-order shortfall alerts with exact kg/bags."
-    }),
-    recoveryWarnings: Schema.array({
-      items: Schema.string(),
-      description: "Production batches or SKUs showing recovery loss below 98.5% or notable variance."
-    }),
-    shiftRecommendations: Schema.array({
-      items: Schema.string(),
-      description: "Actionable next-shift production scheduling recommendations naming line remarks (MIXING/CONVEYOR, GRINDING /MIXING, etc.)."
-    })
-  }
-});
-
+// Firebase AI Logic (Gemini 3.8 Flash) — loaded lazily so AI initialization never blocks auth or live Firestore sync
+let aiDepsPromise = null;
+let aiBackendInstance = null;
+let aiInsightSchemaObj = null;
 let aiInsightModel = null;
 let aiChatModel = null;
 let activeAiChat = null;
 
-function getAiInsightModel() {
+async function ensureAiRuntime() {
+  if (!aiDepsPromise) {
+    aiDepsPromise = import("https://www.gstatic.com/firebasejs/11.10.0/firebase-ai.js");
+  }
+  const { GoogleAIBackend, Schema, getAI, getGenerativeModel } = await aiDepsPromise;
+  if (!aiBackendInstance) {
+    aiBackendInstance = getAI(firebaseApp, { backend: new GoogleAIBackend() });
+  }
+  if (!aiInsightSchemaObj) {
+    aiInsightSchemaObj = Schema.object({
+      properties: {
+        executiveSummary: Schema.string({
+          description: "2-3 sentence operational summary of Bulacan Plant inventory, recovery, and dispatch health."
+        }),
+        stockoutAlerts: Schema.array({
+          items: Schema.string(),
+          description: "Top urgent SKU stockout or open-order shortfall alerts with exact kg/bags."
+        }),
+        recoveryWarnings: Schema.array({
+          items: Schema.string(),
+          description: "Production batches or SKUs showing recovery loss below 98.5% or notable variance."
+        }),
+        shiftRecommendations: Schema.array({
+          items: Schema.string(),
+          description: "Actionable next-shift production scheduling recommendations naming line remarks (MIXING/CONVEYOR, GRINDING /MIXING, etc.)."
+        })
+      }
+    });
+  }
+  return { getGenerativeModel, aiBackend: aiBackendInstance, aiInsightSchema: aiInsightSchemaObj };
+}
+
+async function getAiInsightModel() {
   if (!aiInsightModel) {
+    const { getGenerativeModel, aiBackend, aiInsightSchema } = await ensureAiRuntime();
     aiInsightModel = getGenerativeModel(aiBackend, {
       model: "gemini-3.8-flash",
       generationConfig: {
@@ -566,8 +600,9 @@ function getAiInsightModel() {
   return aiInsightModel;
 }
 
-function getAiChatModel() {
+async function getAiChatModel() {
   if (!aiChatModel) {
+    const { getGenerativeModel, aiBackend } = await ensureAiRuntime();
     aiChatModel = getGenerativeModel(aiBackend, {
       model: "gemini-3.8-flash",
       systemInstruction:
@@ -635,7 +670,8 @@ async function runAiPlantAnalysis() {
 
   try {
     const prompt = `Analyze this live 10K Agri Feeds – Bulacan Plant snapshot and produce a structured operational assessment:\n${contextText}`;
-    const result = await getAiInsightModel().generateContent(prompt);
+    const model = await getAiInsightModel();
+    const result = await model.generateContent(prompt);
     const rawText = result?.response?.text?.() || "";
     if (!rawText.trim()) throw new Error("Gemini returned an empty response.");
     const parsed = JSON.parse(rawText);
@@ -707,7 +743,8 @@ async function sendAiChatMessage(rawPrompt) {
 
   try {
     if (!activeAiChat) {
-      activeAiChat = getAiChatModel().startChat();
+      const chatModel = await getAiChatModel();
+      activeAiChat = chatModel.startChat();
     }
     const { contextText } = buildCurrentAiContext();
     const fullPrompt = `[LIVE BULACAN PLANT SNAPSHOT]\n${contextText}\n\n[OPERATOR QUESTION]\n${trimmed}`;
@@ -792,18 +829,73 @@ function clearWorkspaceListeners() {
   state.unsubWorkspace = [];
 }
 
-function subscribeWorkspace(ownerId) {
+function readSavedWorkspaceForUser(uid) {
+  if (!uid) return { savedWorkspaceId: "", hasExplicitChoice: false };
+  try {
+    return readExplicitWorkspaceChoice({
+      explicitValue: localStorage.getItem(`${WORKSPACE_EXPLICIT_STORAGE_PREFIX}${uid}`) || "",
+      legacyValue: localStorage.getItem(`${LEGACY_WORKSPACE_STORAGE_PREFIX}${uid}`) || "",
+      personalUid: uid
+    });
+  } catch (_) {
+    return { savedWorkspaceId: "", hasExplicitChoice: false };
+  }
+}
+
+function writeExplicitWorkspaceForUser(uid, ownerId) {
+  if (!uid || !ownerId) return;
+  try {
+    localStorage.setItem(`${WORKSPACE_EXPLICIT_STORAGE_PREFIX}${uid}`, ownerId);
+    localStorage.setItem(`${LEGACY_WORKSPACE_STORAGE_PREFIX}${uid}`, ownerId);
+  } catch (_) {}
+}
+
+async function repairMissingMemberRecordIfActiveInvite(ownerId) {
+  const user = state.user;
+  if (!user || !ownerId || ownerId === user.uid) return;
+  const activeInv = state.myInvites.find(
+    (inv) => inv.status === "Active" && inv.workspaceOwnerId === ownerId
+  );
+  if (!activeInv) return;
+  try {
+    const memberRef = doc(db, "users", ownerId, "team_members", user.uid);
+    const snap = await getDoc(memberRef);
+    if (snap.exists()) return;
+    const emailLower = (user.email || "").trim().toLowerCase();
+    const displayName = (user.displayName || activeInv.memberDisplayName || emailLower.split("@")[0] || "Member").slice(0, 120);
+    await setDoc(memberRef, {
+      userId: user.uid,
+      workspaceOwnerId: ownerId,
+      inviteId: activeInv.id,
+      email: emailLower,
+      displayName,
+      role: resolveRole(activeInv.role).label,
+      invitedByEmail: activeInv.invitedByEmail || activeInv.ownerEmail || "admin",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    console.warn("Auto-repair team_members skipped:", err);
+  }
+}
+
+function subscribeWorkspace(ownerId, { persistChoice = false } = {}) {
   clearWorkspaceListeners();
   state.activeWorkspaceOwnerId = ownerId;
+  if (state.user && ownerId && ownerId !== state.user.uid) {
+    state.lastSharedWorkspaceId = ownerId;
+  }
   state.settingsHydrated = false;
   state.plantSettings = null;
   state.hydratedCollections = new Set();
   state.savedDailyLogs = [];
   state.localDailyLogs = readLocalDailyLogs(ownerId);
-  state.workspaceSync.collectionError = "";
+  state.workspaceSync.membershipError = "";
+  state.workspaceSync.collectionErrors = {};
   activeAiChat = null;
-  if (state.user) {
-    localStorage.setItem(`feedmill_web_ws_${state.user.uid}`, ownerId);
+  if (persistChoice && state.user) {
+    state.hadSavedWorkspaceChoice = true;
+    writeExplicitWorkspaceForUser(state.user.uid, ownerId);
   }
 
   const userRef = doc(db, "users", ownerId);
@@ -812,7 +904,9 @@ function subscribeWorkspace(ownerId) {
       collection(userRef, subName),
       (snap) => {
         state.hydratedCollections.add(subName);
-        state.workspaceSync.collectionError = "";
+        if (state.workspaceSync.collectionErrors[subName]) {
+          delete state.workspaceSync.collectionErrors[subName];
+        }
         state.workspaceSync.lastSyncTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
         setter(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
         if (triggerAutoSave) scheduleAutoSaveDailyLogs();
@@ -820,7 +914,7 @@ function subscribeWorkspace(ownerId) {
       },
       (err) => {
         console.warn(`Snapshot error (${subName}):`, err);
-        state.workspaceSync.collectionError = `${subName}: ${err?.message || "Permission or network error"}`;
+        state.workspaceSync.collectionErrors[subName] = err?.message || "Permission or network error";
         render();
       }
     );
@@ -884,14 +978,20 @@ function subscribeWorkspace(ownerId) {
   state.unsubWorkspace.push(unsubSettings);
 
   if (state.user && ownerId !== state.user.uid) {
+    let repairedOnce = false;
     const unsubSelf = onSnapshot(
       doc(userRef, "team_members", state.user.uid),
       (snap) => {
+        state.workspaceSync.membershipError = "";
         state.myMemberRecord = snap.exists() ? snap.data() : null;
+        if (!snap.exists() && !repairedOnce) {
+          repairedOnce = true;
+          repairMissingMemberRecordIfActiveInvite(ownerId);
+        }
         render();
       },
       (err) => {
-        state.workspaceSync.collectionError = `Membership check: ${err?.message || err}`;
+        state.workspaceSync.membershipError = err?.message || String(err);
         render();
       }
     );
@@ -901,6 +1001,50 @@ function subscribeWorkspace(ownerId) {
   }
 
   render();
+}
+
+function applyInviteSnapshotDocs(user, docs = []) {
+  state.workspaceSync.inviteError = "";
+  state.myInvites = docs.map((d) => ({ id: d.id, ...d.data() }));
+  const { savedWorkspaceId, hasExplicitChoice } = readSavedWorkspaceForUser(user.uid);
+  state.hadSavedWorkspaceChoice = hasExplicitChoice;
+
+  const resolution = resolveWorkspaceSelection({
+    savedWorkspaceId,
+    personalUid: user.uid,
+    myInvites: state.myInvites,
+    deepLinkParams
+  });
+  state.pinnedPendingInviteId = resolution.pinnedPendingInvite?.id || "";
+
+  const workspaces = getAvailableWorkspaces();
+  const currentValid = workspaces.some((w) => w.workspaceOwnerId === state.activeWorkspaceOwnerId);
+
+  if (!currentValid) {
+    subscribeWorkspace(resolution.targetWorkspaceId || user.uid, { persistChoice: false });
+  } else if (!state.deepLinkApplied && deepLinkParams.workspaceOwnerId && resolution.targetWorkspaceId === deepLinkParams.workspaceOwnerId) {
+    state.deepLinkApplied = true;
+    if (deepLinkParams.plant && deepLinkParams.plant !== "ALL") {
+      setActivePlantFilter(deepLinkParams.plant);
+    }
+    if (state.activeWorkspaceOwnerId !== resolution.targetWorkspaceId) {
+      subscribeWorkspace(resolution.targetWorkspaceId, { persistChoice: true });
+      showToast(
+        deepLinkParams.plant && deepLinkParams.plant !== "ALL"
+          ? `Switched to shared workspace (${deepLinkParams.plant}).`
+          : "Switched to linked shared plant workspace."
+      );
+    } else {
+      render();
+    }
+  } else if (!savedWorkspaceId && resolution.targetWorkspaceId && resolution.targetWorkspaceId !== state.activeWorkspaceOwnerId) {
+    subscribeWorkspace(resolution.targetWorkspaceId, { persistChoice: false });
+    if (resolution.targetWorkspaceId !== user.uid) {
+      showToast("Connected to live shared plant workspace.");
+    }
+  } else {
+    render();
+  }
 }
 
 function subscribeUserInvites(user) {
@@ -915,37 +1059,7 @@ function subscribeUserInvites(user) {
   state.unsubInvites = onSnapshot(
     q,
     (snap) => {
-      state.workspaceSync.inviteError = "";
-      state.myInvites = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const savedWs = state.hadSavedWorkspaceChoice
-        ? localStorage.getItem(`feedmill_web_ws_${user.uid}`) || ""
-        : "";
-      const resolution = resolveWorkspaceSelection({
-        savedWorkspaceId: savedWs,
-        personalUid: user.uid,
-        myInvites: state.myInvites,
-        deepLinkParams
-      });
-      state.pinnedPendingInviteId = resolution.pinnedPendingInvite?.id || "";
-
-      const workspaces = getAvailableWorkspaces();
-      const currentValid = workspaces.some((w) => w.workspaceOwnerId === state.activeWorkspaceOwnerId);
-
-      if (!currentValid) {
-        subscribeWorkspace(resolution.targetWorkspaceId || user.uid);
-      } else if (!state.deepLinkApplied && deepLinkParams.workspaceOwnerId && resolution.targetWorkspaceId === deepLinkParams.workspaceOwnerId) {
-        state.deepLinkApplied = true;
-        if (state.activeWorkspaceOwnerId !== resolution.targetWorkspaceId) {
-          subscribeWorkspace(resolution.targetWorkspaceId);
-          showToast("Switched to linked shared plant workspace.");
-        } else {
-          render();
-        }
-      } else if (!savedWs && resolution.targetWorkspaceId && resolution.targetWorkspaceId !== state.activeWorkspaceOwnerId) {
-        subscribeWorkspace(resolution.targetWorkspaceId);
-      } else {
-        render();
-      }
+      applyInviteSnapshotDocs(user, snap.docs);
     },
     (err) => {
       console.warn("Invite listener error:", err);
@@ -953,9 +1067,17 @@ function subscribeUserInvites(user) {
       render();
     }
   );
+  // Also run a direct getDocs check so initial invite/shared workspace discovery never stalls
+  getDocs(q)
+    .then((snap) => {
+      if (!state.myInvites.length && snap.docs.length) {
+        applyInviteSnapshotDocs(user, snap.docs);
+      }
+    })
+    .catch(() => {});
 }
 
-async function acceptInvite(invite) {
+async function acceptInvite(invite, plantOverride = "") {
   const user = state.user;
   if (!user) return;
   const emailLower = (user.email || "").trim().toLowerCase();
@@ -996,9 +1118,18 @@ async function acceptInvite(invite) {
     });
   }
   await batch.commit();
-  state.hadSavedWorkspaceChoice = true;
-  showToast(`Joined ${invite.workspaceName || "Bulacan Plant"} as ${resolveRole(invite.role).label}.`);
-  subscribeWorkspace(ownerId);
+  const targetPlant = normalizePlantSectionTarget(
+    plantOverride || extractPlantFromWorkspaceName(invite.workspaceName)
+  );
+  if (targetPlant !== "ALL") {
+    setActivePlantFilter(targetPlant);
+  }
+  showToast(
+    targetPlant !== "ALL"
+      ? `Joined ${invite.workspaceName || "Bulacan Plant"} (${targetPlant}) as ${resolveRole(invite.role).label}.`
+      : `Joined ${invite.workspaceName || "Bulacan Plant"} as ${resolveRole(invite.role).label}.`
+  );
+  subscribeWorkspace(ownerId, { persistChoice: true });
 }
 
 async function declineOrLeaveInvite(invite) {
@@ -1010,10 +1141,9 @@ async function declineOrLeaveInvite(invite) {
   batch.delete(doc(db, "workspace_invites", invite.id));
   batch.delete(doc(db, "users", ownerId, "team_invites", invite.id));
   await batch.commit();
-  showToast("Invitation declined.");
+  showToast("Left shared workspace.");
   if (state.activeWorkspaceOwnerId === ownerId) {
-    state.hadSavedWorkspaceChoice = true;
-    subscribeWorkspace(user.uid);
+    subscribeWorkspace(user.uid, { persistChoice: true });
   }
 }
 
@@ -1095,6 +1225,131 @@ async function switchPendingInviteRole({ inviteId, memberEmail, newRole }) {
     state.updatingAccessKeys.delete(lockKey);
     render();
   }
+}
+
+function populateWorkspaceSelect(selectEl, workspaces, activeId) {
+  if (!selectEl) return;
+  const ownList = workspaces.filter((w) => w.workspaceOwnerId === state.user?.uid);
+  const sharedList = workspaces.filter((w) => w.workspaceOwnerId !== state.user?.uid);
+
+  const renderOpts = (list) =>
+    list
+      .map(
+        (w) =>
+          `<option value="${escapeHtml(w.workspaceOwnerId)}" ${
+            w.workspaceOwnerId === activeId ? "selected" : ""
+          }>${escapeHtml(w.label)}</option>`
+      )
+      .join("");
+
+  const sections = [];
+  if (ownList.length) {
+    sections.push(`<optgroup label="Own Workspace">${renderOpts(ownList)}</optgroup>`);
+  }
+  if (sharedList.length) {
+    sections.push(`<optgroup label="Shared Workspaces (${sharedList.length})">${renderOpts(sharedList)}</optgroup>`);
+  } else {
+    sections.push(`<optgroup label="Shared Workspaces"><option value="" disabled>No shared workspace joined yet</option></optgroup>`);
+  }
+  sections.push(
+    `<optgroup label="Actions"><option value="__OPEN_TEAM__">+ Join / Manage Workspaces...</option></optgroup>`
+  );
+
+  selectEl.innerHTML = sections.join("");
+  selectEl.onchange = () => {
+    const val = selectEl.value;
+    if (val === "__OPEN_TEAM__") {
+      selectEl.value = activeId || state.user?.uid || "";
+      state.activeTab = "team";
+      state.searchText = "";
+      render();
+      return;
+    }
+    if (val && val !== state.activeWorkspaceOwnerId) {
+      const targetWs = workspaces.find((w) => w.workspaceOwnerId === val);
+      subscribeWorkspace(val, { persistChoice: true });
+      showToast(
+        val === state.user?.uid
+          ? "Switched to Own Workspace."
+          : `Switched to ${targetWs?.label || "Shared Workspace"}.`
+      );
+    }
+  };
+}
+
+async function commitWorkspaceInvite({
+  targetOwnerId = state.activeWorkspaceOwnerId,
+  memberEmail,
+  memberDisplayName = "",
+  plantSection = "ALL",
+  role = "Operator"
+}) {
+  const ownerId = String(targetOwnerId || state.activeWorkspaceOwnerId || "").trim();
+  const cleanEmail = String(memberEmail || "").trim().toLowerCase();
+  const userEmailLower = String(state.user?.email || "").trim().toLowerCase();
+  if (!ownerId) throw new Error("No active workspace selected.");
+  if (ownerId === state.user?.uid && cleanEmail && cleanEmail === userEmailLower) {
+    throw new Error("You are already the Admin owner of your own workspace.");
+  }
+
+  const workspaces = getAvailableWorkspaces();
+  const targetWs = workspaces.find((w) => w.workspaceOwnerId === ownerId);
+  const ownerEmailForInvite =
+    targetWs?.ownerEmail || (ownerId === state.user?.uid ? userEmailLower : "") || userEmailLower;
+
+  const pass = await generatePendingInvitePass({
+    ownerId,
+    ownerEmail: ownerEmailForInvite,
+    inviterEmail: userEmailLower,
+    memberEmail: cleanEmail,
+    memberDisplayName,
+    plantSection,
+    role,
+    baseUrl: getWebOriginBase(),
+    timestampValue: serverTimestamp()
+  });
+
+  const rootInvRef = doc(db, "workspace_invites", pass.inviteId);
+  const wsInvRef = doc(db, "users", ownerId, "team_invites", pass.inviteId);
+  const [rootSnap, wsSnap] = await Promise.all([
+    getDoc(rootInvRef).catch(() => null),
+    getDoc(wsInvRef).catch(() => null)
+  ]);
+
+  const batch = writeBatch(db);
+  const existingData = wsSnap?.exists() ? wsSnap.data() : rootSnap?.exists() ? rootSnap.data() : null;
+  const adminUpdateFields = {
+    role: pass.role,
+    memberDisplayName: pass.memberDisplayName,
+    workspaceName: pass.workspaceName,
+    invitedByEmail: pass.firestorePayload.invitedByEmail,
+    updatedAt: serverTimestamp()
+  };
+
+  if (rootSnap?.exists()) batch.update(rootInvRef, adminUpdateFields);
+  else batch.set(rootInvRef, pass.firestorePayload);
+
+  if (wsSnap?.exists()) batch.update(wsInvRef, adminUpdateFields);
+  else batch.set(wsInvRef, pass.firestorePayload);
+
+  if (existingData?.memberUid) {
+    const memberRef = doc(db, "users", ownerId, "team_members", existingData.memberUid);
+    const memberSnap = await getDoc(memberRef).catch(() => null);
+    if (memberSnap?.exists()) {
+      batch.update(memberRef, buildMemberRoleUpdatePayload(pass.role, serverTimestamp()));
+    }
+  }
+
+  await batch.commit();
+  state.generatedPendingInvite = pass;
+  logBreadcrumb({
+    category: "System",
+    action: "Generated Workspace Invite",
+    details: `${pass.memberEmail} (${pass.role}) • ${pass.workspaceName} • ${pass.inviteCode}`,
+    entityRef: pass.inviteId,
+    severity: "Success"
+  });
+  return pass;
 }
 
 function downloadFile(filename, content, mimeType) {
@@ -1829,49 +2084,39 @@ const modalActions = {
     }
   },
 
-  async sendInvite({ email, displayName, role, customNote, openGmail }) {
+  async sendInvite({ email, displayName, plantSection = "ALL", role, customNote, openGmail }) {
     try {
-      const cleanEmail = String(email || "").trim().toLowerCase();
-      const ownerId = state.activeWorkspaceOwnerId;
-      const inviteId = await buildInviteDocId(ownerId, cleanEmail);
-      const payload = buildWorkspaceInvitePayload(
-        {
-          workspaceOwnerId: ownerId,
-          workspaceName: "Bulacan Plant",
-          ownerEmail: state.user?.email || "",
-          memberEmail: cleanEmail,
-          memberDisplayName: displayName,
-          role,
-          invitedByEmail: state.user?.email || ""
-        },
-        serverTimestamp()
-      );
-      const batch = writeBatch(db);
-      batch.set(doc(db, "workspace_invites", inviteId), payload);
-      batch.set(doc(db, "users", ownerId, "team_invites", inviteId), payload);
-      await batch.commit();
-
+      const pass = await commitWorkspaceInvite({
+        targetOwnerId: state.activeWorkspaceOwnerId,
+        memberEmail: email,
+        memberDisplayName: displayName,
+        plantSection,
+        role
+      });
       closeModal();
-      showToast(`Invited ${cleanEmail} as ${role}.`);
-      logBreadcrumb({ category: "System", action: "Invited Team Member", details: `${cleanEmail} (${role})`, entityRef: inviteId, severity: "Success" });
+      showToast(`Invited ${pass.memberEmail} (${pass.workspaceName}) as ${pass.role}. Code: ${pass.inviteCode}`);
 
       if (openGmail) {
         const emailContent = buildInviteEmailPayload({
-          recipientEmail: cleanEmail,
-          recipientName: displayName,
-          role,
+          recipientEmail: pass.memberEmail,
+          recipientName: pass.memberDisplayName,
+          role: pass.role,
           inviterEmail: state.user?.email || "",
-          workspaceOwnerId: ownerId,
-          inviteId,
+          workspaceName: pass.workspaceName,
+          workspaceOwnerId: pass.workspaceOwnerId,
+          inviteId: pass.inviteId,
+          plantSection: pass.plantSection,
+          inviteCode: pass.inviteCode,
           customNote,
           baseUrl: getWebOriginBase()
         });
         window.open(
-          buildGmailWebComposeUrl({ to: cleanEmail, subject: emailContent.subject, body: emailContent.body }),
+          buildGmailWebComposeUrl({ to: pass.memberEmail, subject: emailContent.subject, body: emailContent.body }),
           "_blank",
           "noopener"
         );
       }
+      render();
     } catch (err) {
       showToast(err?.message || "Failed to send team invite.");
     }
@@ -2010,25 +2255,18 @@ function render() {
 
   const activeRole = getActiveRole();
   const workspaces = getAvailableWorkspaces();
+  const activeWorkspaceObj =
+    workspaces.find((w) => w.workspaceOwnerId === state.activeWorkspaceOwnerId) || workspaces[0];
+  const syncErrorSummary = getWorkspaceSyncErrorSummary(state.workspaceSync);
+  const isShared = Boolean(state.activeWorkspaceOwnerId && state.activeWorkspaceOwnerId !== state.user.uid);
   const wsSelect = document.getElementById("workspace-select");
-  wsSelect.innerHTML = workspaces
-    .map(
-      (w) => `<option value="${escapeHtml(w.workspaceOwnerId)}" ${w.workspaceOwnerId === state.activeWorkspaceOwnerId ? "selected" : ""}>${escapeHtml(w.label)}</option>`
-    )
-    .join("");
-  wsSelect.onchange = () => {
-    if (wsSelect.value && wsSelect.value !== state.activeWorkspaceOwnerId) {
-      state.hadSavedWorkspaceChoice = true;
-      subscribeWorkspace(wsSelect.value);
-    }
-  };
+  populateWorkspaceSelect(wsSelect, workspaces, state.activeWorkspaceOwnerId);
 
   document.getElementById("active-role-line").textContent = `Role: ${activeRole.label}`;
   document.getElementById("signed-in-email").textContent = state.user.email || state.user.displayName || "Signed In";
   const syncLineEl = document.getElementById("sidebar-sync-line");
   if (syncLineEl) {
-    const isShared = state.activeWorkspaceOwnerId && state.activeWorkspaceOwnerId !== state.user.uid;
-    syncLineEl.textContent = state.workspaceSync.collectionError
+    syncLineEl.textContent = syncErrorSummary
       ? "Sync warning (check Team tab)"
       : `${isShared ? "Shared live workspace" : "Personal live workspace"}${state.workspaceSync.lastSyncTime ? ` • ${state.workspaceSync.lastSyncTime}` : ""}`;
   }
@@ -2049,18 +2287,133 @@ function render() {
   document.getElementById("page-title").textContent = currentTabMeta.label;
   document.getElementById("page-subtitle").textContent = currentTabMeta.subtitle;
 
+  const headerWsBadge = document.getElementById("header-workspace-badge");
+  if (headerWsBadge) {
+    const sharedInvite = isShared
+      ? state.myInvites.find((inv) => inv.status === "Active" && inv.workspaceOwnerId === state.activeWorkspaceOwnerId)
+      : null;
+    const sharedName =
+      sharedInvite?.workspaceName ||
+      sharedInvite?.ownerEmail ||
+      activeWorkspaceObj?.ownerEmail ||
+      "Shared Team";
+    headerWsBadge.textContent = isShared
+      ? `Shared Workspace • ${sharedName} • ${activeRole.label}`
+      : `Own Workspace • ${activeRole.label}`;
+    headerWsBadge.classList.toggle("shared", isShared);
+    headerWsBadge.title = activeWorkspaceObj?.label || "Active Workspace";
+  }
+
+  const topWsSelect = document.getElementById("topbar-workspace-select");
+  populateWorkspaceSelect(topWsSelect, workspaces, state.activeWorkspaceOwnerId);
+
+  const quickToggleBtn = document.getElementById("topbar-quick-toggle-ws-btn");
+  if (quickToggleBtn) {
+    const sharedList = workspaces.filter((w) => w.workspaceOwnerId !== state.user?.uid);
+    if (sharedList.length > 0 && state.user?.uid) {
+      const targetShared =
+        sharedList.find((w) => w.workspaceOwnerId === state.lastSharedWorkspaceId) || sharedList[0];
+      const sharedShort =
+        targetShared.ownerEmail ||
+        targetShared.label.replace(/^Shared:\s*/i, "").slice(0, 22);
+      quickToggleBtn.classList.remove("hidden", "to-shared");
+      if (isShared) {
+        quickToggleBtn.textContent = "↔ Own Workspace";
+        quickToggleBtn.title = "Quickly switch back to your Own Workspace";
+        quickToggleBtn.onclick = () => {
+          subscribeWorkspace(state.user.uid, { persistChoice: true });
+          showToast("Switched to Own Workspace.");
+        };
+      } else {
+        quickToggleBtn.classList.add("to-shared");
+        quickToggleBtn.textContent = `↔ Shared (${sharedShort})`;
+        quickToggleBtn.title = `Quickly switch to Shared Workspace (${targetShared.label})`;
+        quickToggleBtn.onclick = () => {
+          subscribeWorkspace(targetShared.workspaceOwnerId, { persistChoice: true });
+          showToast(`Switched to Shared Workspace (${sharedShort}).`);
+        };
+      }
+    } else {
+      quickToggleBtn.classList.add("hidden");
+      quickToggleBtn.onclick = null;
+    }
+  }
+
+  const topPlantSelect = document.getElementById("topbar-plant-select");
+  if (topPlantSelect) {
+    const activePlant = state.sectionFilter || "ALL";
+    topPlantSelect.innerHTML = [
+      `<option value="ALL" ${activePlant === "ALL" ? "selected" : ""}>All Plants (4 Sections)</option>`,
+      ...PLANT_SECTIONS.map(
+        (sec) => `<option value="${escapeHtml(sec)}" ${activePlant === sec ? "selected" : ""}>${escapeHtml(sec)}</option>`
+      )
+    ].join("");
+    topPlantSelect.onchange = () => {
+      setActivePlantFilter(topPlantSelect.value);
+      render();
+    };
+  }
+
+  const headerSync = computeHeaderSyncStatus({
+    workspaceSync: state.workspaceSync,
+    hydratedCollectionsCount: state.hydratedCollections.size,
+    totalCollectionsCount: TOTAL_WORKSPACE_COLLECTIONS,
+    isOnline: typeof navigator === "undefined" ? true : navigator.onLine !== false,
+    isSharedWorkspace: isShared
+  });
+  const syncChipEl = document.getElementById("topbar-sync-status");
+  const syncLabelEl = document.getElementById("topbar-sync-label");
+  const syncDetailEl = document.getElementById("topbar-sync-detail");
+  const syncRefreshBtn = document.getElementById("topbar-refresh-sync-btn");
+  if (syncChipEl && syncLabelEl && syncDetailEl) {
+    syncChipEl.className = `sync-status-chip ${headerSync.level}`;
+    syncChipEl.title = headerSync.errorSummary || `${headerSync.label} — ${headerSync.detail}`;
+    syncLabelEl.textContent = headerSync.label;
+    syncDetailEl.textContent = headerSync.detail;
+    syncChipEl.onclick = (e) => {
+      if (syncRefreshBtn && e.target === syncRefreshBtn) return;
+      if (headerSync.level === "warn" || headerSync.level === "offline") {
+        state.activeTab = "team";
+        state.searchText = "";
+        render();
+      }
+    };
+  }
+  if (syncRefreshBtn) {
+    syncRefreshBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (state.user) {
+        subscribeUserInvites(state.user);
+        subscribeWorkspace(state.activeWorkspaceOwnerId || state.user.uid, { persistChoice: false });
+        showToast("Refreshing live Firestore sync...");
+        render();
+      }
+    };
+  }
+
   const topbarActions = document.getElementById("topbar-actions");
   topbarActions.innerHTML = activeRole.canWriteOperations
     ? `
+      <button id="top-team-btn" class="btn btn-sm">Team (${workspaces.length})</button>
       <button id="top-reports-btn" class="btn btn-sm">Reports</button>
       <button id="top-new-order" class="btn btn-sm">+ New Order</button>
       <button id="top-log-dispatch" class="btn btn-sm">+ Log Dispatch</button>
       <button id="top-log-batch" class="btn btn-primary btn-sm">+ Log Batch</button>
     `
     : `
+      <button id="top-team-btn" class="btn btn-sm">Team (${workspaces.length})</button>
       <button id="top-reports-btn" class="btn btn-sm">Reports</button>
       <span class="pill pill-neutral">Read-Only (${activeRole.label})</span>
     `;
+
+  const topTeamBtn = document.getElementById("top-team-btn");
+  if (topTeamBtn) {
+    topTeamBtn.onclick = () => {
+      state.activeTab = "team";
+      state.searchText = "";
+      render();
+    };
+  }
 
   const topRepBtn = document.getElementById("top-reports-btn");
   if (topRepBtn) {
@@ -2161,11 +2514,41 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
     };
   }
 
-  // Summary quick-jump & quick-share
+  // Summary quick-jump, plant card switching & quick-share
   viewRoot.querySelectorAll("[data-goto-tab]").forEach((btn) => {
     btn.onclick = () => {
       state.activeTab = btn.dataset.gotoTab;
       state.searchText = "";
+      render();
+    };
+  });
+
+  viewRoot.querySelectorAll("[data-select-plant-card]").forEach((card) => {
+    const togglePlantCard = () => {
+      const sec = card.dataset.selectPlantCard;
+      setActivePlantFilter(state.sectionFilter === sec ? "ALL" : sec);
+      render();
+    };
+    card.onclick = togglePlantCard;
+    card.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        togglePlantCard();
+      }
+    };
+  });
+
+  const sumAllPlantsBtn = document.getElementById("summary-all-plants-btn");
+  if (sumAllPlantsBtn) {
+    sumAllPlantsBtn.onclick = () => {
+      setActivePlantFilter("ALL");
+      render();
+    };
+  }
+
+  viewRoot.querySelectorAll("[data-clear-plant-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      setActivePlantFilter("ALL");
       render();
     };
   });
@@ -2203,7 +2586,7 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
   if (addSkuBtn) addSkuBtn.onclick = () => openSkuModal(state, null, modalActions);
 
   const invSec = document.getElementById("inv-section-filter");
-  if (invSec) invSec.onchange = () => { state.sectionFilter = invSec.value; render(); };
+  if (invSec) invSec.onchange = () => { setActivePlantFilter(invSec.value); render(); };
 
   const invStatus = document.getElementById("inv-status-filter");
   if (invStatus) invStatus.onchange = () => { state.inventoryStatusFilter = invStatus.value; render(); };
@@ -2232,7 +2615,7 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
     invReset.onclick = () => {
       state.simLookbackDays = Number(state.plantSettings?.lookbackDays || 14);
       state.simBufferPct = null;
-      state.sectionFilter = "ALL";
+      setActivePlantFilter("ALL");
       state.inventoryStatusFilter = "ALL";
       render();
     };
@@ -2499,7 +2882,7 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
 
   viewRoot.querySelectorAll("[data-daily-section]").forEach((btn) => {
     btn.onclick = () => {
-      state.dailySectionFilter = btn.dataset.dailySection;
+      setActivePlantFilter(btn.dataset.dailySection);
       render();
     };
   });
@@ -2916,7 +3299,7 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
   if (repEnd) repEnd.onchange = () => { state.reportEndDate = repEnd.value; render(); };
 
   const repSec = document.getElementById("report-section-select");
-  if (repSec) repSec.onchange = () => { state.reportSectionFilter = repSec.value; render(); };
+  if (repSec) repSec.onchange = () => { setActivePlantFilter(repSec.value); render(); };
 
   const repToday = document.getElementById("report-today-btn");
   if (repToday) {
@@ -3083,7 +3466,7 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
     refreshWsBtn.onclick = () => {
       if (state.user) {
         subscribeUserInvites(state.user);
-        subscribeWorkspace(state.activeWorkspaceOwnerId || state.user.uid);
+        subscribeWorkspace(state.activeWorkspaceOwnerId || state.user.uid, { persistChoice: false });
         showToast("Refreshed live Firestore sync & shared workspaces.");
       }
     };
@@ -3093,8 +3476,7 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
     btn.onclick = () => {
       const targetId = btn.dataset.switchWorkspace;
       if (targetId && targetId !== state.activeWorkspaceOwnerId) {
-        state.hadSavedWorkspaceChoice = true;
-        subscribeWorkspace(targetId);
+        subscribeWorkspace(targetId, { persistChoice: true });
         showToast("Switched active Bulacan Plant workspace.");
       }
     };
@@ -3117,6 +3499,133 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
     };
   });
 
+  const joinByCodeForm = document.getElementById("join-by-code-form");
+  if (joinByCodeForm) {
+    joinByCodeForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const raw = document.getElementById("join-code-input")?.value || "";
+      const match = findMatchingInviteByCodeOrLink(state.myInvites, raw);
+      if (!match) {
+        const pendingCount = getPendingInvitesForMe().length;
+        showToast(
+          pendingCount
+            ? "No pending invite matched that code/link. Check the code or click Accept & Switch above."
+            : `No invite for ${state.user?.email || "your email"} matched that code/link.`
+        );
+        return;
+      }
+      const { invite, plantSection } = match;
+      if (invite.status === "Active") {
+        if (plantSection && plantSection !== "ALL") setActivePlantFilter(plantSection);
+        subscribeWorkspace(invite.workspaceOwnerId, { persistChoice: true });
+        showToast(
+          plantSection && plantSection !== "ALL"
+            ? `Switched to shared workspace (${plantSection}).`
+            : "Switched to shared workspace."
+        );
+      } else {
+        await acceptInvite(invite, plantSection);
+      }
+    };
+  }
+
+  const pendingGenForm = document.getElementById("pending-invite-generator-form");
+  if (pendingGenForm) {
+    pendingGenForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const targetOwnerId =
+        pendingGenForm.querySelector("[name='workspaceOwnerId']")?.value || ownerId;
+      const plantSection = pendingGenForm.querySelector("[name='plantSection']")?.value || "ALL";
+      const role = pendingGenForm.querySelector("[name='role']")?.value || "Operator";
+      const memberEmail = pendingGenForm.querySelector("[name='memberEmail']")?.value || "";
+      const memberDisplayName = pendingGenForm.querySelector("[name='memberDisplayName']")?.value || "";
+      const submitBtn = pendingGenForm.querySelector("#pending-gen-submit-btn");
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const pass = await commitWorkspaceInvite({
+          targetOwnerId,
+          memberEmail,
+          memberDisplayName,
+          plantSection,
+          role
+        });
+        showToast(`Generated invite ${pass.inviteCode} for ${pass.memberEmail} (${pass.workspaceName}).`);
+        render();
+      } catch (err) {
+        showToast(err?.message || "Failed to generate invite link & code.");
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    };
+  }
+
+  const pendingSwitchOwnBtn = document.getElementById("pending-switch-own-btn");
+  if (pendingSwitchOwnBtn && state.user?.uid) {
+    pendingSwitchOwnBtn.onclick = () => {
+      subscribeWorkspace(state.user.uid, { persistChoice: true });
+      showToast("Switched to Own Workspace.");
+    };
+  }
+
+  const genPass = state.generatedPendingInvite;
+  if (genPass) {
+    const copyCodeBtn = document.getElementById("copy-generated-code-btn");
+    if (copyCodeBtn) {
+      copyCodeBtn.onclick = async () => {
+        await navigator.clipboard.writeText(genPass.inviteCode);
+        showToast(`Copied invite code: ${genPass.inviteCode}`);
+      };
+    }
+    const copyLinkBtn = document.getElementById("copy-generated-link-btn");
+    if (copyLinkBtn) {
+      copyLinkBtn.onclick = async () => {
+        await navigator.clipboard.writeText(genPass.inviteLink);
+        showToast(`Copied plant invite link for ${genPass.memberEmail}.`);
+      };
+    }
+    const shareGenBtn = document.getElementById("share-generated-invite-btn");
+    if (shareGenBtn && typeof navigator.share === "function") {
+      shareGenBtn.onclick = async () => {
+        try {
+          await navigator.share({
+            title: `${genPass.workspaceName} Invite (${genPass.inviteCode})`,
+            text: genPass.shareText,
+            url: genPass.inviteLink
+          });
+        } catch (_) {}
+      };
+    }
+    const gmailGenBtn = document.getElementById("gmail-generated-invite-btn");
+    if (gmailGenBtn) {
+      gmailGenBtn.onclick = () => {
+        const mail = buildInviteEmailPayload({
+          recipientEmail: genPass.memberEmail,
+          recipientName: genPass.memberDisplayName,
+          role: genPass.role,
+          inviterEmail: state.user?.email || "",
+          workspaceName: genPass.workspaceName,
+          workspaceOwnerId: genPass.workspaceOwnerId,
+          inviteId: genPass.inviteId,
+          plantSection: genPass.plantSection,
+          inviteCode: genPass.inviteCode,
+          baseUrl: getWebOriginBase()
+        });
+        window.open(
+          buildGmailWebComposeUrl({ to: genPass.memberEmail, subject: mail.subject, body: mail.body }),
+          "_blank",
+          "noopener"
+        );
+      };
+    }
+    const dismissGenBtn = document.getElementById("dismiss-generated-invite-btn");
+    if (dismissGenBtn) {
+      dismissGenBtn.onclick = () => {
+        state.generatedPendingInvite = null;
+        render();
+      };
+    }
+  }
+
   const copyWebBtn = document.getElementById("copy-web-url-btn");
   if (copyWebBtn) {
     copyWebBtn.onclick = async () => {
@@ -3128,17 +3637,41 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
   const teamInviteBtn = document.getElementById("team-invite-btn");
   if (teamInviteBtn) teamInviteBtn.onclick = () => openInviteMemberModal(modalActions);
 
+  viewRoot.querySelectorAll("[data-copy-invite-code]").forEach((btn) => {
+    btn.onclick = async () => {
+      const inv = state.workspaceInvites.find((i) => i.id === btn.dataset.copyInviteCode);
+      if (!inv) return;
+      const plantScope = extractPlantFromWorkspaceName(inv.workspaceName);
+      const code = buildWorkspaceInviteCode({
+        inviteId: inv.id,
+        workspaceOwnerId: inv.workspaceOwnerId || ownerId,
+        plantSection: plantScope
+      });
+      await navigator.clipboard.writeText(code);
+      showToast(`Copied invite code: ${code}`);
+    };
+  });
+
   viewRoot.querySelectorAll("[data-gmail-invite]").forEach((btn) => {
     btn.onclick = () => {
       const inv = state.workspaceInvites.find((i) => i.id === btn.dataset.gmailInvite);
       if (!inv) return;
+      const plantScope = extractPlantFromWorkspaceName(inv.workspaceName);
+      const inviteCode = buildWorkspaceInviteCode({
+        inviteId: inv.id,
+        workspaceOwnerId: inv.workspaceOwnerId || ownerId,
+        plantSection: plantScope
+      });
       const mail = buildInviteEmailPayload({
         recipientEmail: inv.memberEmail,
         recipientName: inv.memberDisplayName,
         role: inv.role,
         inviterEmail: state.user?.email || "",
+        workspaceName: inv.workspaceName || formatPlantWorkspaceName(plantScope),
         workspaceOwnerId: inv.workspaceOwnerId || ownerId,
         inviteId: inv.id,
+        plantSection: plantScope,
+        inviteCode,
         baseUrl: getWebOriginBase()
       });
       window.open(buildGmailWebComposeUrl({ to: inv.memberEmail, subject: mail.subject, body: mail.body }), "_blank", "noopener");
@@ -3149,12 +3682,20 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
     btn.onclick = async () => {
       const inv = state.workspaceInvites.find((i) => i.id === btn.dataset.copyInviteLink);
       if (!inv) return;
+      const plantScope = extractPlantFromWorkspaceName(inv.workspaceName);
+      const inviteCode = buildWorkspaceInviteCode({
+        inviteId: inv.id,
+        workspaceOwnerId: inv.workspaceOwnerId || ownerId,
+        plantSection: plantScope
+      });
       const link = buildWebInviteLink({
         baseUrl: getWebOriginBase(),
         workspaceOwnerId: inv.workspaceOwnerId || ownerId,
         recipientEmail: inv.memberEmail,
         role: inv.role,
-        inviteId: inv.id
+        inviteId: inv.id,
+        plantSection: plantScope,
+        inviteCode
       });
       await navigator.clipboard.writeText(link);
       showToast(`Invite link copied for ${inv.memberEmail}.`);
@@ -3168,6 +3709,9 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
       batch.delete(doc(db, "workspace_invites", invId));
       batch.delete(doc(db, "users", ownerId, "team_invites", invId));
       await batch.commit();
+      if (state.generatedPendingInvite?.inviteId === invId) {
+        state.generatedPendingInvite = null;
+      }
       showToast("Invite cancelled.");
     };
   });
@@ -3250,6 +3794,14 @@ function bindViewEvents(viewRoot, summaries, activeRole) {
   }
 }
 
+getRedirectResult(auth).catch((err) => {
+  const errEl = document.getElementById("auth-error");
+  if (err && errEl) {
+    errEl.textContent = err?.message || "Google redirect sign-in failed.";
+    errEl.classList.remove("hidden");
+  }
+});
+
 document.getElementById("google-signin-btn").onclick = async () => {
   const errEl = document.getElementById("auth-error");
   errEl.classList.add("hidden");
@@ -3257,6 +3809,16 @@ document.getElementById("google-signin-btn").onclick = async () => {
     await signInWithPopup(auth, googleProvider);
   } catch (err) {
     const code = err?.code || "";
+    if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment") {
+      try {
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      } catch (redirErr) {
+        errEl.textContent = redirErr?.message || "Google Sign-In redirect failed.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+    }
     if (code === "auth/unauthorized-domain") {
       const host = window.location.hostname || "localhost";
       errEl.innerHTML =
@@ -3286,10 +3848,18 @@ onAuthStateChanged(auth, (user) => {
     render();
     return;
   }
-  const rawSavedWs = localStorage.getItem(`feedmill_web_ws_${user.uid}`) || "";
-  state.hadSavedWorkspaceChoice = Boolean(rawSavedWs);
-  const savedWs = rawSavedWs || user.uid;
-  subscribeWorkspace(savedWs);
+  const { savedWorkspaceId, hasExplicitChoice } = readSavedWorkspaceForUser(user.uid);
+  state.hadSavedWorkspaceChoice = hasExplicitChoice;
+  const initialWs = savedWorkspaceId || user.uid;
+  subscribeWorkspace(initialWs, { persistChoice: false });
   subscribeUserInvites(user);
   render();
+});
+
+window.addEventListener("online", () => {
+  if (state.user) render();
+});
+
+window.addEventListener("offline", () => {
+  if (state.user) render();
 });

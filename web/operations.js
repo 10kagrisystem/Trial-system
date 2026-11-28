@@ -7,7 +7,8 @@ export const FIREBASE_CONFIG = {
   authDomain: `${FIRESTORE_PROJECT_ID}.firebaseapp.com`,
   projectId: FIRESTORE_PROJECT_ID,
   storageBucket: `${FIRESTORE_PROJECT_ID}.firebasestorage.app`,
-  messagingSenderId: "730709933770"
+  messagingSenderId: "730709933770",
+  appId: "1:730709933770:android:46434be03f398508413e33"
 };
 
 export const PLANT_SECTIONS = [
@@ -259,6 +260,52 @@ export async function buildInviteDocId(workspaceOwnerId, memberEmail) {
   return `inv_${cleanOwner}_${digest}`;
 }
 
+export const PLANT_CODE_TAGS = {
+  ALL: "ALL",
+  "SAN ROQUE": "SRQ",
+  PANDACAQUI: "PDQ",
+  "LA UNION QUAIL FEEDS": "LUQ",
+  SELECTA: "SEL"
+};
+
+export function normalizePlantSectionTarget(plantSection = "ALL") {
+  const raw = String(plantSection || "").trim().toUpperCase();
+  const matched = PLANT_SECTIONS.find((sec) => sec.toUpperCase() === raw);
+  return matched || "ALL";
+}
+
+export function formatPlantWorkspaceName(plantSection = "ALL") {
+  const normalized = normalizePlantSectionTarget(plantSection);
+  return normalized === "ALL" ? "Bulacan Plant" : `Bulacan Plant • ${normalized}`;
+}
+
+export function extractPlantFromWorkspaceName(workspaceName = "") {
+  const upper = String(workspaceName || "").toUpperCase();
+  const matched = PLANT_SECTIONS.find((sec) => upper.includes(sec.toUpperCase()));
+  return matched || "ALL";
+}
+
+export function buildWorkspaceInviteCode({
+  inviteId = "",
+  workspaceOwnerId = "",
+  plantSection = "ALL"
+} = {}) {
+  const normalizedPlant = normalizePlantSectionTarget(plantSection);
+  const tag = PLANT_CODE_TAGS[normalizedPlant] || "ALL";
+  const cleanInvite = String(inviteId || "").trim();
+  const lastSegment = cleanInvite.includes("_")
+    ? cleanInvite.slice(cleanInvite.lastIndexOf("_") + 1)
+    : cleanInvite;
+  let token = lastSegment.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 6);
+  if (token.length < 6) {
+    const ownerFallback = String(workspaceOwnerId || "10K")
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .toUpperCase();
+    token = (token + ownerFallback + "000000").slice(0, 6);
+  }
+  return `10K-${tag}-${token}`;
+}
+
 export function parseInviteQueryParams(searchStr = "") {
   const params = new URLSearchParams(searchStr || "");
   return {
@@ -266,7 +313,9 @@ export function parseInviteQueryParams(searchStr = "") {
     inviteId: (params.get("invite") || "").trim(),
     workspaceOwnerId: (params.get("workspace") || "").trim(),
     email: (params.get("email") || "").trim().toLowerCase(),
-    role: (params.get("role") || "").trim()
+    role: (params.get("role") || "").trim(),
+    plant: normalizePlantSectionTarget(params.get("plant") || ""),
+    inviteCode: (params.get("code") || "").trim().toUpperCase()
   };
 }
 
@@ -275,7 +324,9 @@ export function buildWebInviteLink({
   workspaceOwnerId = "",
   recipientEmail = "",
   role = "Operator",
-  inviteId = ""
+  inviteId = "",
+  plantSection = "ALL",
+  inviteCode = ""
 }) {
   const cleanBase = String(baseUrl || HOSTED_WEB_URL).replace(/\/+$/, "");
   const params = new URLSearchParams();
@@ -284,6 +335,9 @@ export function buildWebInviteLink({
   if (workspaceOwnerId) params.set("workspace", String(workspaceOwnerId).trim());
   if (recipientEmail) params.set("email", String(recipientEmail).trim().toLowerCase());
   params.set("role", resolveRole(role).label);
+  const normalizedPlant = normalizePlantSectionTarget(plantSection);
+  if (normalizedPlant !== "ALL") params.set("plant", normalizedPlant);
+  if (String(inviteCode || "").trim()) params.set("code", String(inviteCode).trim().toUpperCase());
   return `${cleanBase}/?${params.toString()}`;
 }
 
@@ -295,6 +349,8 @@ export function buildInviteEmailPayload({
   workspaceName = "Bulacan Plant",
   workspaceOwnerId = "",
   inviteId = "",
+  plantSection = "",
+  inviteCode = "",
   customNote = "",
   baseUrl = HOSTED_WEB_URL
 }) {
@@ -302,36 +358,170 @@ export function buildInviteEmailPayload({
   const greetingName = String(recipientName || "").trim() || cleanRecipient.split("@")[0] || "Team Member";
   const inviter = String(inviterEmail || "").trim() || "a workspace administrator";
   const resolvedRole = resolveRole(role);
+  const resolvedPlant = plantSection
+    ? normalizePlantSectionTarget(plantSection)
+    : extractPlantFromWorkspaceName(workspaceName);
+  const resolvedCode =
+    String(inviteCode || "").trim().toUpperCase() ||
+    (inviteId ? buildWorkspaceInviteCode({ inviteId, workspaceOwnerId, plantSection: resolvedPlant }) : "");
   const inviteLink = buildWebInviteLink({
     baseUrl,
     workspaceOwnerId,
     recipientEmail: cleanRecipient,
     role: resolvedRole.label,
-    inviteId
+    inviteId,
+    plantSection: resolvedPlant,
+    inviteCode: resolvedCode
   });
-  const subject = `Invitation to join ${workspaceName} (FeedMill Ops) as ${resolvedRole.label}`;
+  const subject = `Invitation to join ${workspaceName} (10K Agri Ops) as ${resolvedRole.label}`;
   const lines = [
     `Hi ${greetingName},`,
     "",
-    `${inviter} invited you to collaborate on the ${workspaceName} workspace in FeedMill Ops.`
+    `${inviter} invited you to collaborate on the ${workspaceName} workspace in 10K Agri Ops.`
   ];
   if (String(customNote || "").trim()) {
     lines.push("", `Note: ${String(customNote).trim()}`);
   }
   lines.push(
     "",
+    `Plant Scope: ${resolvedPlant === "ALL" ? "All Plants (Bulacan Plant)" : resolvedPlant}`,
     `Assigned Role: ${resolvedRole.label}`,
-    `Permissions: ${resolvedRole.summary}`,
+    `Permissions: ${resolvedRole.summary}`
+  );
+  if (resolvedCode) {
+    lines.push(`Invitation Code: ${resolvedCode}`);
+  }
+  lines.push(
     "",
     "Open your invitation link (computer or Android):",
     inviteLink,
     "",
     "How to accept your invite:",
-    "1. Open the link above in your browser or FeedMill Ops app.",
+    "1. Open the link above in your browser or 10K Agri Ops app (or paste the Invite Code in Team & Access).",
     `2. Sign in with Google using this exact email: ${cleanRecipient}`,
     '3. Click "Accept & Switch" on the pending invitation banner.'
   );
-  return { subject, body: lines.join("\n"), inviteLink };
+  return { subject, body: lines.join("\n"), inviteLink, inviteCode: resolvedCode };
+}
+
+export async function generatePendingInvitePass({
+  ownerId,
+  ownerEmail = "",
+  inviterEmail = "",
+  memberEmail,
+  memberDisplayName = "",
+  plantSection = "ALL",
+  role = "Operator",
+  baseUrl = HOSTED_WEB_URL,
+  timestampValue = null
+} = {}) {
+  const cleanOwnerId = String(ownerId || "").trim();
+  const cleanEmail = String(memberEmail || "").trim().toLowerCase();
+  if (!cleanOwnerId) throw new Error("Workspace owner ID is required.");
+  if (!cleanEmail || cleanEmail.length < 3 || !cleanEmail.includes("@") || !cleanEmail.includes(".")) {
+    throw new Error("Enter a valid Google email address.");
+  }
+  const resolvedPlant = normalizePlantSectionTarget(plantSection);
+  const workspaceName = formatPlantWorkspaceName(resolvedPlant);
+  const resolvedRole = resolveRole(role).label;
+  const inviteId = await buildInviteDocId(cleanOwnerId, cleanEmail);
+  const inviteCode = buildWorkspaceInviteCode({
+    inviteId,
+    workspaceOwnerId: cleanOwnerId,
+    plantSection: resolvedPlant
+  });
+  const inviteLink = buildWebInviteLink({
+    baseUrl,
+    workspaceOwnerId: cleanOwnerId,
+    recipientEmail: cleanEmail,
+    role: resolvedRole,
+    inviteId,
+    plantSection: resolvedPlant,
+    inviteCode
+  });
+  const firestorePayload = buildWorkspaceInvitePayload(
+    {
+      workspaceOwnerId: cleanOwnerId,
+      workspaceName,
+      ownerEmail,
+      memberEmail: cleanEmail,
+      memberDisplayName,
+      role: resolvedRole,
+      invitedByEmail: inviterEmail || ownerEmail || cleanOwnerId
+    },
+    timestampValue
+  );
+  const shareText = [
+    `10K Agri Ops • Plant Workspace Invite`,
+    `Workspace: ${workspaceName}`,
+    `Role: ${resolvedRole}`,
+    `Google Email: ${cleanEmail}`,
+    `Invite Code: ${inviteCode}`,
+    `Invite Link: ${inviteLink}`
+  ].join("\n");
+
+  return {
+    inviteId,
+    workspaceOwnerId: cleanOwnerId,
+    workspaceName,
+    plantSection: resolvedPlant,
+    memberEmail: cleanEmail,
+    memberDisplayName: firestorePayload.memberDisplayName,
+    role: resolvedRole,
+    inviteCode,
+    inviteLink,
+    shareText,
+    firestorePayload
+  };
+}
+
+export function findMatchingInviteByCodeOrLink(invites = [], rawInput = "") {
+  const trimmed = String(rawInput || "").trim();
+  if (!trimmed) return null;
+
+  let queryInviteId = "";
+  let queryCode = "";
+  let queryPlant = "";
+  if (trimmed.includes("://") || trimmed.includes("?") || trimmed.includes("invite=") || trimmed.includes("code=")) {
+    const searchPart = trimmed.includes("?") ? trimmed.slice(trimmed.indexOf("?")) : `?${trimmed}`;
+    const parsed = parseInviteQueryParams(searchPart);
+    queryInviteId = parsed.inviteId;
+    queryCode = parsed.inviteCode;
+    queryPlant = parsed.plant;
+  } else if (trimmed.startsWith("inv_")) {
+    queryInviteId = trimmed;
+  } else {
+    queryCode = trimmed.toUpperCase().replace(/\s+/g, "");
+  }
+
+  for (const inv of invites) {
+    if (!inv || !inv.id) continue;
+    const invPlant = extractPlantFromWorkspaceName(inv.workspaceName);
+    const invCode = buildWorkspaceInviteCode({
+      inviteId: inv.id,
+      workspaceOwnerId: inv.workspaceOwnerId,
+      plantSection: invPlant
+    });
+    const genericCode = buildWorkspaceInviteCode({
+      inviteId: inv.id,
+      workspaceOwnerId: inv.workspaceOwnerId,
+      plantSection: "ALL"
+    });
+    const matchesId = Boolean(queryInviteId && inv.id === queryInviteId);
+    const matchesCode = Boolean(
+      queryCode &&
+        (invCode === queryCode ||
+          genericCode === queryCode ||
+          invCode.endsWith(`-${queryCode}`))
+    );
+    if (matchesId || matchesCode) {
+      return {
+        invite: inv,
+        plantSection: normalizePlantSectionTarget(queryPlant || invPlant)
+      };
+    }
+  }
+  return null;
 }
 
 export function buildGmailWebComposeUrl({ to, subject, body }) {
@@ -2311,6 +2501,91 @@ export function resolveWorkspaceSelection({
     targetWorkspaceId,
     pinnedPendingInvite: matchingPendingInvite,
     linkedOwnerPendingJoin: Boolean(linkedOwnerId && !validOwnerIds.has(linkedOwnerId))
+  };
+}
+
+export const WORKSPACE_EXPLICIT_STORAGE_PREFIX = "feedmill_web_ws_explicit_";
+export const LEGACY_WORKSPACE_STORAGE_PREFIX = "feedmill_web_ws_";
+
+export function readExplicitWorkspaceChoice({
+  explicitValue = "",
+  legacyValue = "",
+  personalUid = ""
+} = {}) {
+  const cleanExplicit = String(explicitValue || "").trim();
+  const cleanLegacy = String(legacyValue || "").trim();
+  const cleanPersonal = String(personalUid || "").trim();
+
+  if (cleanExplicit) {
+    return { savedWorkspaceId: cleanExplicit, hasExplicitChoice: true };
+  }
+  // Ignore legacy personal-UID entries because previous versions auto-wrote user.uid on startup
+  // and inadvertently prevented auto-switching to joined shared workspaces.
+  if (cleanLegacy && cleanLegacy !== cleanPersonal) {
+    return { savedWorkspaceId: cleanLegacy, hasExplicitChoice: true };
+  }
+  return { savedWorkspaceId: "", hasExplicitChoice: false };
+}
+
+export function getWorkspaceSyncErrorSummary(workspaceSync = {}) {
+  if (!workspaceSync || typeof workspaceSync !== "object") return "";
+  const parts = [];
+  if (workspaceSync.inviteError) parts.push(`Invites: ${workspaceSync.inviteError}`);
+  if (workspaceSync.membershipError) parts.push(`Membership: ${workspaceSync.membershipError}`);
+  const colErrors = workspaceSync.collectionErrors;
+  if (colErrors && typeof colErrors === "object") {
+    for (const [colName, msg] of Object.entries(colErrors)) {
+      if (msg) parts.push(`${colName}: ${msg}`);
+    }
+  } else if (workspaceSync.collectionError) {
+    parts.push(String(workspaceSync.collectionError));
+  }
+  return parts.join(" | ");
+}
+
+export const TOTAL_WORKSPACE_COLLECTIONS = 13;
+
+export function computeHeaderSyncStatus({
+  workspaceSync = {},
+  hydratedCollectionsCount = 0,
+  totalCollectionsCount = TOTAL_WORKSPACE_COLLECTIONS,
+  isOnline = true,
+  isSharedWorkspace = false
+} = {}) {
+  const errorSummary = getWorkspaceSyncErrorSummary(workspaceSync);
+  const lastSyncTime = String(workspaceSync?.lastSyncTime || "").trim();
+  const safeHydrated = Math.max(0, Number(hydratedCollectionsCount || 0));
+  const safeTotal = Math.max(1, Number(totalCollectionsCount || TOTAL_WORKSPACE_COLLECTIONS));
+
+  if (!isOnline) {
+    return {
+      level: "offline",
+      label: "Offline",
+      detail: lastSyncTime ? `Last synced ${lastSyncTime}` : "Browser offline • cached view",
+      errorSummary
+    };
+  }
+  if (errorSummary) {
+    return {
+      level: "warn",
+      label: "Sync Warning",
+      detail: errorSummary,
+      errorSummary
+    };
+  }
+  if (safeHydrated < safeTotal) {
+    return {
+      level: "connecting",
+      label: `Syncing (${safeHydrated}/${safeTotal})`,
+      detail: isSharedWorkspace ? "Connecting shared workspace..." : "Connecting personal workspace...",
+      errorSummary: ""
+    };
+  }
+  return {
+    level: "live",
+    label: "Synced Live",
+    detail: lastSyncTime ? `Updated ${lastSyncTime}` : isSharedWorkspace ? "Shared real-time" : "Personal real-time",
+    errorSummary: ""
   };
 }
 

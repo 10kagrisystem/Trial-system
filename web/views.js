@@ -5,15 +5,51 @@ import {
   REPORT_SECTION_OPTIONS,
   WORKSPACE_ROLE_OPTIONS,
   buildPlantReport,
+  buildWorkspaceInviteCode,
   computeDailyLogs,
+  computeKpis,
   computeRawMaterialForecasts,
   effectiveDispatchWeightKg,
+  extractPlantFromWorkspaceName,
+  formatPlantWorkspaceName,
+  getWorkspaceSyncErrorSummary,
   inferMaterialSector,
   missingCatalogEntities,
+  normalizePlantSectionTarget,
   resolvedDispatchStatus,
   resolveRole,
   todayIsoDate
 } from "./operations.js";
+
+function buildProductSectionMap(skus = []) {
+  const map = new Map();
+  for (const sku of skus) {
+    const key = String(sku.productName || "").trim().toLowerCase();
+    if (key && sku.section) map.set(key, sku.section);
+  }
+  return map;
+}
+
+function matchesPlantFilter(recordSection, productName, productSectionMap, sectionFilter) {
+  if (!sectionFilter || sectionFilter === "ALL") return true;
+  const resolved = String(
+    recordSection || productSectionMap.get(String(productName || "").trim().toLowerCase()) || ""
+  ).trim();
+  return resolved === sectionFilter;
+}
+
+function renderActivePlantFilterBanner(sectionFilter) {
+  if (!sectionFilter || sectionFilter === "ALL") return "";
+  return `
+    <div class="banner no-print" style="margin:0; padding:10px 14px;">
+      <div>
+        <strong>Plant View: ${escapeHtml(sectionFilter)}</strong>
+        <span style="font-size:12px; color:var(--muted); margin-left:6px;">Showing records scoped to this plant.</span>
+      </div>
+      <button type="button" class="btn btn-sm" data-clear-plant-filter="ALL">Show All Plants</button>
+    </div>
+  `;
+}
 
 export function escapeHtml(value) {
   return String(value ?? "")
@@ -99,8 +135,39 @@ function renderRoleSwitcher({
 }
 
 export function renderSummaryTab(state, summaries, kpis) {
-  const criticalList = summaries.filter((s) => s.status === "Critical" || s.status === "Low Watch").slice(0, 8);
-  const openOrders = state.orders.filter((o) => o.status === "Open" || o.status === "Partially Dispatched").slice(0, 8);
+  const secFilter = state.sectionFilter || "ALL";
+  const isPlantFiltered = secFilter !== "ALL";
+  const productSectionMap = buildProductSectionMap(state.skus);
+
+  const scopedSummaries = isPlantFiltered
+    ? summaries.filter((s) => s.sku.section === secFilter)
+    : summaries;
+  const scopedOrders = isPlantFiltered
+    ? state.orders.filter((o) => matchesPlantFilter(o.section, o.productName, productSectionMap, secFilter))
+    : state.orders;
+  const scopedDispatches = isPlantFiltered
+    ? state.dispatches.filter((d) => matchesPlantFilter(d.sourcePlant, d.productName, productSectionMap, secFilter))
+    : state.dispatches;
+  const scopedBatches = isPlantFiltered
+    ? state.batches.filter((b) => matchesPlantFilter(b.section, b.productName, productSectionMap, secFilter))
+    : state.batches;
+  const scopedSchedules = isPlantFiltered
+    ? state.schedules.filter((s) => matchesPlantFilter(s.section, s.productName, productSectionMap, secFilter))
+    : state.schedules;
+
+  const displayKpis = isPlantFiltered
+    ? computeKpis({
+        summaries: scopedSummaries,
+        orders: scopedOrders,
+        dispatches: scopedDispatches,
+        batches: scopedBatches,
+        rawMaterials: state.rawMaterials,
+        schedules: scopedSchedules
+      })
+    : kpis;
+
+  const criticalList = scopedSummaries.filter((s) => s.status === "Critical" || s.status === "Low Watch").slice(0, 8);
+  const openOrders = scopedOrders.filter((o) => o.status === "Open" || o.status === "Partially Dispatched").slice(0, 8);
   const forecasts = computeRawMaterialForecasts({
     materials: state.rawMaterials,
     batches: state.batches,
@@ -109,15 +176,24 @@ export function renderSummaryTab(state, summaries, kpis) {
     lookbackDays: state.simLookbackDays
   });
   const urgentMats = forecasts.filter((f) => f.status !== "Healthy").slice(0, 6);
-  const pendingReprocess = state.reprocessItems.filter((r) => !r.flaggedToInventory && String(r.status || "").toLowerCase() !== "damaged");
+  const pendingReprocess = state.reprocessItems.filter(
+    (r) =>
+      !r.flaggedToInventory &&
+      String(r.status || "").toLowerCase() !== "damaged" &&
+      matchesPlantFilter(r.section, r.productName, productSectionMap, secFilter)
+  );
 
   const sectionCards = PLANT_SECTIONS.map((sec) => {
     const secSkus = summaries.filter((s) => s.sku.section === sec);
     const availKg = secSkus.reduce((sum, s) => sum + Math.max(0, s.availableStockKg), 0);
     const crit = secSkus.filter((s) => s.status === "Critical").length;
+    const isActive = secFilter === sec;
     return `
-      <div class="card" style="padding:14px; display:grid; gap:4px;">
-        <div style="font-size:11px; font-weight:700; color:var(--muted);">${escapeHtml(sec)}</div>
+      <div class="card plant-card-interactive ${isActive ? "active" : ""}" data-select-plant-card="${escapeHtml(sec)}" role="button" tabindex="0" aria-pressed="${isActive ? "true" : "false"}" style="padding:14px; display:grid; gap:4px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+          <span style="font-size:11px; font-weight:700; color:${isActive ? "var(--emerald)" : "var(--muted)"};">${escapeHtml(sec)}</span>
+          ${isActive ? `<span class="pill pill-healthy" style="font-size:10px; padding:1px 7px;">Active</span>` : ""}
+        </div>
         <div style="font-size:18px; font-weight:800;">${formatNum(availKg, 0)} kg</div>
         <div style="font-size:12px; color:var(--muted);">${secSkus.length} SKUs • ${crit > 0 ? `<span style="color:var(--critical);font-weight:700;">${crit} critical</span>` : "All healthy/watch"}</div>
       </div>
@@ -125,6 +201,17 @@ export function renderSummaryTab(state, summaries, kpis) {
   }).join("");
 
   return `
+    ${
+      isPlantFiltered
+        ? `<div class="banner no-print">
+            <div>
+              <strong>Plant View: ${escapeHtml(secFilter)}</strong>
+              <div style="font-size:12px; color:var(--muted);">KPIs, watchlist, orders &amp; alerts below are filtered to ${escapeHtml(secFilter)}. Click another plant card or reset to view all 4 plants.</div>
+            </div>
+            <button id="summary-all-plants-btn" type="button" class="btn btn-sm">All Plants</button>
+          </div>`
+        : ""
+    }
     ${
       urgentMats.length
         ? `<div class="banner banner-warn">
@@ -162,23 +249,23 @@ export function renderSummaryTab(state, summaries, kpis) {
     <div class="kpi-grid">
       <div class="card kpi-card">
         <div class="kpi-label">Finished Stock Available</div>
-        <div class="kpi-value">${formatNum(kpis.totalStockKg, 0)} kg</div>
-        <div class="kpi-sub">${formatNum(kpis.totalBags, 0)} bags across ${state.skus.length} SKUs</div>
+        <div class="kpi-value">${formatNum(displayKpis.totalStockKg, 0)} kg</div>
+        <div class="kpi-sub">${formatNum(displayKpis.totalBags, 0)} bags across ${scopedSummaries.length} SKUs</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Open Customer Orders</div>
-        <div class="kpi-value">${kpis.openOrdersCount}</div>
-        <div class="kpi-sub">${formatNum(kpis.openOrderKg, 0)} kg remaining to dispatch</div>
+        <div class="kpi-value">${displayKpis.openOrdersCount}</div>
+        <div class="kpi-sub">${formatNum(displayKpis.openOrderKg, 0)} kg remaining to dispatch</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Dispatched Volume</div>
-        <div class="kpi-value">${formatNum(kpis.totalDispatchedKg, 0)} kg</div>
-        <div class="kpi-sub">${state.dispatches.length} delivery receipts logged</div>
+        <div class="kpi-value">${formatNum(displayKpis.totalDispatchedKg, 0)} kg</div>
+        <div class="kpi-sub">${scopedDispatches.length} delivery receipts logged</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Recovery &amp; Alerts</div>
-        <div class="kpi-value">${formatNum(kpis.avgRecoveryPct, 1)}%</div>
-        <div class="kpi-sub">${kpis.criticalSkus} critical SKUs • ${kpis.activeSchedules} queued runs</div>
+        <div class="kpi-value">${formatNum(displayKpis.avgRecoveryPct, 1)}%</div>
+        <div class="kpi-sub">${displayKpis.criticalSkus} critical SKUs • ${displayKpis.activeSchedules} queued runs</div>
       </div>
     </div>
 
@@ -323,6 +410,8 @@ export function renderInventoryTab(state, summaries, activeRole) {
 
 export function renderOrdersTab(state, activeRole) {
   const q = state.searchText.toLowerCase();
+  const secFilter = state.sectionFilter || "ALL";
+  const productSectionMap = buildProductSectionMap(state.skus);
   const rows = state.orders.filter((o) => {
     const matchesSearch =
       !q ||
@@ -333,10 +422,12 @@ export function renderOrdersTab(state, activeRole) {
     const matchesFilter =
       f === "ALL" ||
       (f === "PRIORITY" ? Boolean(o.priority || o.rushOrder) : o.status === f);
-    return matchesSearch && matchesFilter;
+    const matchesPlant = matchesPlantFilter(o.section, o.productName, productSectionMap, secFilter);
+    return matchesSearch && matchesFilter && matchesPlant;
   });
 
   return `
+    ${renderActivePlantFilterBanner(secFilter)}
     <div class="card" style="display:grid; gap:12px;">
       <div class="section-head" style="margin-bottom:0;">
         <h3>Customer Orders (${rows.length})</h3>
@@ -409,6 +500,8 @@ export function renderOrdersTab(state, activeRole) {
 
 export function renderDispatchedTab(state, activeRole) {
   const q = state.searchText.toLowerCase();
+  const secFilter = state.sectionFilter || "ALL";
+  const productSectionMap = buildProductSectionMap(state.skus);
   const rows = state.dispatches.filter((d) => {
     const matchesSearch =
       !q ||
@@ -418,10 +511,12 @@ export function renderDispatchedTab(state, activeRole) {
       (d.driverName || "").toLowerCase().includes(q);
     const st = resolvedDispatchStatus(d);
     const matchesStatus = state.dispatchStatusFilter === "ALL" || st === state.dispatchStatusFilter;
-    return matchesSearch && matchesStatus;
+    const matchesPlant = matchesPlantFilter(d.sourcePlant, d.productName, productSectionMap, secFilter);
+    return matchesSearch && matchesStatus && matchesPlant;
   });
 
   return `
+    ${renderActivePlantFilterBanner(secFilter)}
     <div class="card" style="display:grid; gap:12px;">
       <div class="section-head" style="margin-bottom:0;">
         <h3>Dispatched Deliveries (${rows.length})</h3>
@@ -479,8 +574,15 @@ export function renderDispatchedTab(state, activeRole) {
 }
 
 export function renderScheduleTab(state, activeRole) {
-  const rows = state.schedules.filter((s) => state.scheduleStatusFilter === "ALL" || s.status === state.scheduleStatusFilter);
+  const secFilter = state.sectionFilter || "ALL";
+  const productSectionMap = buildProductSectionMap(state.skus);
+  const rows = state.schedules.filter(
+    (s) =>
+      (state.scheduleStatusFilter === "ALL" || s.status === state.scheduleStatusFilter) &&
+      matchesPlantFilter(s.section, s.productName, productSectionMap, secFilter)
+  );
   return `
+    ${renderActivePlantFilterBanner(secFilter)}
     <div class="card" style="display:grid; gap:12px;">
       <div class="section-head" style="margin-bottom:0;">
         <h3>Scheduled Production Queue (${rows.length})</h3>
@@ -537,10 +639,16 @@ export function renderScheduleTab(state, activeRole) {
 
 export function renderRecoveryTab(state, activeRole) {
   const sub = state.recoverySubTab || "batches";
+  const secFilter = state.sectionFilter || "ALL";
+  const productSectionMap = buildProductSectionMap(state.skus);
+  const scopedBatches =
+    secFilter === "ALL"
+      ? state.batches
+      : state.batches.filter((b) => matchesPlantFilter(b.section, b.productName, productSectionMap, secFilter));
 
   const subNav = `
     <div class="subtabs no-print">
-      <button type="button" class="chip ${sub === "batches" ? "active" : ""}" data-recovery-sub="batches">Production Batches (${state.batches.length})</button>
+      <button type="button" class="chip ${sub === "batches" ? "active" : ""}" data-recovery-sub="batches">Production Batches (${scopedBatches.length})</button>
       <button type="button" class="chip ${sub === "daily" ? "active" : ""}" data-recovery-sub="daily">Daily Plant Log</button>
       <button type="button" class="chip ${sub === "monitor" ? "active" : ""}" data-recovery-sub="monitor">Section Output &amp; Recovery Monitor</button>
     </div>
@@ -558,8 +666,12 @@ export function renderRecoveryTab(state, activeRole) {
       ? state.selectedDailyLogDate
       : logs[0]?.date || todayIsoDate();
     const dayLog = logs.find((l) => l.date === activeDay) || logs[0];
+    const visibleSkuRows = dayLog
+      ? dayLog.skuRows.filter((r) => secFilter === "ALL" || r.sku.section === secFilter)
+      : [];
     return `
       ${subNav}
+      ${renderActivePlantFilterBanner(secFilter)}
       <div class="card" style="display:grid; gap:12px;">
         <div class="section-head" style="margin-bottom:0;">
           <h3>Daily Plant Stock &amp; Movement Log</h3>
@@ -588,7 +700,7 @@ export function renderRecoveryTab(state, activeRole) {
                 <table>
                   <thead><tr><th>Product</th><th>Section</th><th>Produced</th><th>Dispatched</th><th>Closing Stock</th><th>Open Orders</th></tr></thead>
                   <tbody>
-                    ${dayLog.skuRows
+                    ${visibleSkuRows
                       .map(
                         (r) => `<tr>
                           <td><strong>${escapeHtml(r.sku.productName)}</strong></td>
@@ -611,7 +723,8 @@ export function renderRecoveryTab(state, activeRole) {
   }
 
   if (sub === "monitor") {
-    const sectionRows = PLANT_SECTIONS.map((sec) => {
+    const sectionsToShow = secFilter === "ALL" ? PLANT_SECTIONS : PLANT_SECTIONS.filter((sec) => sec === secFilter);
+    const sectionRows = sectionsToShow.map((sec) => {
       const sb = state.batches.filter((b) => b.section === sec);
       const exp = sb.reduce((s, b) => s + Number(b.expectedWeightKg || 0), 0);
       const rec = sb.reduce((s, b) => s + Number(b.actualRecoveredKg || 0), 0);
@@ -620,7 +733,7 @@ export function renderRecoveryTab(state, activeRole) {
         .filter((r) => r.section === sec && (r.status === "Scheduled" || r.status === "In Progress"))
         .reduce((s, r) => s + Number(r.targetBags || 0), 0);
       return `
-        <div class="card" style="display:grid; gap:8px;">
+        <div class="card ${secFilter === sec ? "plant-card-interactive active" : ""}" style="display:grid; gap:8px;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <strong>${escapeHtml(sec)}</strong>
             ${statusPill(pct >= 98.5 ? "Healthy" : pct >= 95 ? "Low Watch" : "Critical")}
@@ -631,14 +744,15 @@ export function renderRecoveryTab(state, activeRole) {
         </div>
       `;
     }).join("");
-    return `${subNav}<div class="two-col">${sectionRows}</div>`;
+    return `${subNav}${renderActivePlantFilterBanner(secFilter)}<div class="two-col">${sectionRows}</div>`;
   }
 
   return `
     ${subNav}
+    ${renderActivePlantFilterBanner(secFilter)}
     <div class="card" style="display:grid; gap:12px;">
       <div class="section-head" style="margin-bottom:0;">
-        <h3>Production Recovery Batches (${state.batches.length})</h3>
+        <h3>Production Recovery Batches (${scopedBatches.length})</h3>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
           ${
             activeRole.canWriteOperations
@@ -654,8 +768,8 @@ export function renderRecoveryTab(state, activeRole) {
           <thead><tr><th>Date</th><th>Section</th><th>Product</th><th>Bags</th><th>Expected vs Recovered</th><th>Recovery %</th><th>Actions</th></tr></thead>
           <tbody>
             ${
-              state.batches.length
-                ? state.batches
+              scopedBatches.length
+                ? scopedBatches
                     .map(
                       (b) => `<tr>
                         <td>${escapeHtml(b.date)}</td>
@@ -877,15 +991,23 @@ export function renderMaterialsTab(state, activeRole) {
 }
 
 export function renderReprocessTab(state, activeRole) {
+  const secFilter = state.sectionFilter || "ALL";
+  const productSectionMap = buildProductSectionMap(state.skus);
   const linkedDispatchIds = new Set(state.reprocessItems.map((r) => r.sourceDispatchId).filter(Boolean));
   const unqueuedReturned = state.dispatches.filter(
-    (d) => d.returnConfirmed && Number(d.returnedBags || 0) > 0 && d.id && !linkedDispatchIds.has(d.id)
+    (d) =>
+      d.returnConfirmed &&
+      Number(d.returnedBags || 0) > 0 &&
+      d.id &&
+      !linkedDispatchIds.has(d.id) &&
+      matchesPlantFilter(d.sourcePlant, d.productName, productSectionMap, secFilter)
   );
 
   const isDam = (r) => !r.flaggedToInventory && String(r.status || "").toLowerCase() === "damaged";
   const isPend = (r) => !r.flaggedToInventory && !isDam(r);
   const f = state.reprocessFilter;
   const rows = state.reprocessItems.filter((item) => {
+    if (!matchesPlantFilter(item.section, item.productName, productSectionMap, secFilter)) return false;
     if (f === "FAST") return isPend(item) && Boolean(item.fastActionNeeded);
     if (f === "PENDING") return isPend(item) && item.status === "Pending Reprocess";
     if (f === "REPROCESSING") return isPend(item) && item.status === "Reprocessing";
@@ -895,6 +1017,7 @@ export function renderReprocessTab(state, activeRole) {
   });
 
   return `
+    ${renderActivePlantFilterBanner(secFilter)}
     ${
       activeRole.canWriteOperations && unqueuedReturned.length
         ? `<div class="banner banner-warn">
@@ -1824,6 +1947,7 @@ export function renderTeamTab(state, activeRole, {
         availableWorkspaces.find((w) => w.workspaceOwnerId === state.activeWorkspaceOwnerId)?.ownerEmail ||
         "Owner";
 
+  const syncErrorSummary = getWorkspaceSyncErrorSummary(workspaceSync);
   return `
     <div class="card" style="display:grid; gap:12px;">
       <div class="section-head" style="margin-bottom:0;">
@@ -1835,11 +1959,11 @@ export function renderTeamTab(state, activeRole, {
       </div>
 
       ${
-        workspaceSync.inviteError || workspaceSync.collectionError
+        syncErrorSummary
           ? `<div class="banner banner-critical">
               <div>
                 <strong>Live Sync Warning</strong>
-                <div style="font-size:12px; color:#6b1f18;">${escapeHtml(workspaceSync.inviteError || workspaceSync.collectionError)}</div>
+                <div style="font-size:12px; color:#6b1f18;">${escapeHtml(syncErrorSummary)}</div>
               </div>
             </div>`
           : ""
@@ -1895,11 +2019,25 @@ export function renderTeamTab(state, activeRole, {
           : ""
       }
 
+      <form id="join-by-code-form" class="join-code-box no-print">
+        <div>
+          <strong style="font-size:13px;">Join a Shared Plant Workspace by Invite Code or Link</strong>
+          <div style="font-size:12px; color:var(--muted);">
+            Have an invitation code (e.g., <code>10K-SRQ-7A3F9C</code>) or invite link from an administrator? Paste it below to match your pending invite and switch right to that plant.
+          </div>
+        </div>
+        <div class="join-code-row">
+          <input id="join-code-input" type="text" placeholder="Paste invite code (10K-...) or full invite URL..." />
+          <button id="join-by-code-btn" type="submit" class="btn btn-primary btn-sm">Join by Code / Link</button>
+        </div>
+      </form>
+
       <div class="sync-diag-grid">
         <div><strong>Firebase Project:</strong> <code>${FIRESTORE_PROJECT_ID}</code></div>
         <div><strong>Database ID:</strong> <code>${FIRESTORE_DATABASE_ID.slice(0, 22)}...</code></div>
         <div><strong>Signed-in Email:</strong> ${escapeHtml(state.user?.email || "—")} ${state.user?.emailVerified ? '<span class="pill pill-healthy">Verified</span>' : '<span class="pill pill-warn">Unverified</span>'}</div>
-        <div><strong>Active Data Counts:</strong> ${state.skus.length} SKUs • ${state.orders.length} Orders • ${state.batches.length} Batches</div>
+        <div><strong>Workspace Mode:</strong> ${state.activeWorkspaceOwnerId === state.user?.uid ? "Personal (Owner)" : "Shared Workspace"} • Invites: ${state.myInvites.length} (${sharedWorkspaces.length} joined, ${myPending.length} pending)</div>
+        <div><strong>Last Live Sync:</strong> ${escapeHtml(workspaceSync.lastSyncTime || "Connecting...")} • ${state.skus.length} SKUs • ${state.orders.length} Orders • ${state.batches.length} Batches</div>
       </div>
     </div>
 
@@ -1981,45 +2119,172 @@ export function renderTeamTab(state, activeRole, {
       </div>
     </div>
 
-    <div class="card">
-      <div class="section-head"><h3>Pending Invitations Sent (${pendingInvites.length})</h3></div>
-      ${
-        pendingInvites.length
-          ? `<div class="table-wrap"><table><thead><tr><th>Invited Email</th><th>Access Level</th><th>Delivery</th><th>Actions</th></tr></thead><tbody>
-              ${pendingInvites
-                .map((inv) => {
-                  const isUpdating = state.updatingAccessKeys.has(`invite:${inv.id}`);
-                  const isPinned = pinnedPendingInviteId && inv.id === pinnedPendingInviteId;
-                  const roleCell = activeRole.canManageTeam
-                    ? renderRoleSwitcher({
-                        currentRole: inv.role,
-                        targetType: "invite",
-                        inviteId: inv.id,
-                        memberEmail: inv.memberEmail || "",
-                        memberName: inv.memberDisplayName || inv.memberEmail || "",
-                        disabled: isUpdating
-                      })
-                    : statusPill(resolveRole(inv.role).label);
-                  return `<tr ${isPinned ? 'style="background:var(--amber-soft);"' : ""}>
-                    <td><strong>${escapeHtml(inv.memberEmail)}</strong>${isPinned ? ' <span class="pill pill-warn">Invite Link</span>' : ""}</td>
-                    <td>${roleCell}</td>
-                    <td>${escapeHtml(inv.emailDeliveryStatus || "Pending sign-in")}</td>
-                    <td class="action-cell">
-                      <button class="btn btn-sm" data-gmail-invite="${escapeHtml(inv.id)}">Open Gmail</button>
-                      <button class="btn btn-sm" data-copy-invite-link="${escapeHtml(inv.id)}">Copy Link</button>
-                      ${
-                        activeRole.canManageTeam
-                          ? `<button class="btn btn-danger btn-sm" data-cancel-invite="${escapeHtml(inv.id)}">Cancel</button>`
-                          : ""
-                      }
-                    </td>
-                  </tr>`;
-                })
-                .join("")}
-            </tbody></table></div>`
-          : `<div class="empty-state">No pending team invitations sent from this workspace.</div>`
-      }
-    </div>
+    ${(() => {
+      const adminWorkspaces = availableWorkspaces.filter((w) => resolveRole(w.role).canManageTeam);
+      const canShareSys = typeof navigator !== "undefined" && typeof navigator.share === "function";
+      const gen = state.generatedPendingInvite;
+      const defaultPlant = normalizePlantSectionTarget(state.sectionFilter || "ALL");
+
+      const generatorHtml = activeRole.canManageTeam
+        ? `
+          <form id="pending-invite-generator-form" class="invite-gen-box no-print">
+            <div>
+              <strong style="font-size:13.5px;">Generate &amp; Share Plant Workspace Invite Link / Code</strong>
+              <div style="font-size:12px; color:var(--muted);">
+                Create a tracked pending invite scoped to a specific plant with an instant <code>10K-...</code> code and direct link.
+              </div>
+            </div>
+            <div class="invite-gen-grid">
+              ${
+                adminWorkspaces.length > 1
+                  ? `<div class="form-field">
+                      <label>Target Workspace</label>
+                      <select id="pending-gen-workspace" name="workspaceOwnerId">
+                        ${adminWorkspaces
+                          .map(
+                            (w) =>
+                              `<option value="${escapeHtml(w.workspaceOwnerId)}" ${
+                                w.workspaceOwnerId === state.activeWorkspaceOwnerId ? "selected" : ""
+                              }>${escapeHtml(w.label)}</option>`
+                          )
+                          .join("")}
+                      </select>
+                    </div>`
+                  : `<input type="hidden" id="pending-gen-workspace" name="workspaceOwnerId" value="${escapeHtml(state.activeWorkspaceOwnerId)}" />`
+              }
+              <div class="form-field">
+                <label>Plant Scope</label>
+                <select id="pending-gen-plant" name="plantSection">
+                  <option value="ALL" ${defaultPlant === "ALL" ? "selected" : ""}>All Plants (Bulacan Plant)</option>
+                  ${PLANT_SECTIONS.map(
+                    (sec) => `<option value="${escapeHtml(sec)}" ${defaultPlant === sec ? "selected" : ""}>${escapeHtml(sec)}</option>`
+                  ).join("")}
+                </select>
+              </div>
+              <div class="form-field">
+                <label>Role</label>
+                <select id="pending-gen-role" name="role">
+                  ${WORKSPACE_ROLE_OPTIONS.map(
+                    (r) => `<option value="${escapeHtml(r)}" ${r === "Operator" ? "selected" : ""}>${escapeHtml(r)}</option>`
+                  ).join("")}
+                </select>
+              </div>
+              <div class="form-field">
+                <label>Teammate Google Email</label>
+                <input id="pending-gen-email" name="memberEmail" type="email" placeholder="teammate@gmail.com" required />
+              </div>
+              <div class="form-field">
+                <label>Name / Position (optional)</label>
+                <input id="pending-gen-name" name="memberDisplayName" placeholder="e.g., Shift Lead" />
+              </div>
+              <div class="form-field">
+                <button id="pending-gen-submit-btn" type="submit" class="btn btn-primary">Generate Invite Link &amp; Code</button>
+              </div>
+            </div>
+          </form>
+        `
+        : `<div class="banner no-print" style="margin-bottom:14px;">
+            <div>
+              <strong>Admin Role Required to Generate Plant Invites</strong>
+              <div style="font-size:12px; color:#36453e;">
+                You are currently viewing this workspace as <strong>${escapeHtml(activeRole.label)}</strong>. Switch to your own workspace to invite teammates.
+              </div>
+            </div>
+            ${
+              state.user?.uid && state.activeWorkspaceOwnerId !== state.user.uid
+                ? `<button type="button" id="pending-switch-own-btn" class="btn btn-primary btn-sm">Switch to Own Workspace</button>`
+                : ""
+            }
+          </div>`;
+
+      const readyPassHtml = gen
+        ? `
+          <div class="ready-pass-card no-print" id="ready-invite-pass-card">
+            <div class="ready-pass-header">
+              <div>
+                <strong style="color:var(--emerald-dark); font-size:14px;">Ready to Share • ${escapeHtml(gen.memberEmail)}</strong>
+                <div style="font-size:12px; color:#36453e;">
+                  Workspace: <strong>${escapeHtml(gen.workspaceName)}</strong> • Role: <strong>${escapeHtml(gen.role)}</strong>
+                </div>
+              </div>
+              <span class="code-pill">${escapeHtml(gen.inviteCode)}</span>
+            </div>
+            <code class="invite-link-code">${escapeHtml(gen.inviteLink)}</code>
+            <div class="action-cell">
+              <button type="button" id="copy-generated-code-btn" class="btn btn-primary btn-sm">Copy Code</button>
+              <button type="button" id="copy-generated-link-btn" class="btn btn-sm">Copy Link</button>
+              ${canShareSys ? `<button type="button" id="share-generated-invite-btn" class="btn btn-sm">Share</button>` : ""}
+              <button type="button" id="gmail-generated-invite-btn" class="btn btn-email btn-sm">Open Gmail</button>
+              <button type="button" id="dismiss-generated-invite-btn" class="btn btn-sm">Dismiss</button>
+            </div>
+          </div>
+        `
+        : "";
+
+      const tableHtml = pendingInvites.length
+        ? `<div class="table-wrap"><table><thead><tr><th>Invited Email &amp; Plant</th><th>Invite Code</th><th>Access Level</th><th>Delivery</th><th>Actions</th></tr></thead><tbody>
+            ${pendingInvites
+              .map((inv) => {
+                const isUpdating = state.updatingAccessKeys.has(`invite:${inv.id}`);
+                const isPinned = pinnedPendingInviteId && inv.id === pinnedPendingInviteId;
+                const plantScope = extractPlantFromWorkspaceName(inv.workspaceName);
+                const code = buildWorkspaceInviteCode({
+                  inviteId: inv.id,
+                  workspaceOwnerId: inv.workspaceOwnerId || state.activeWorkspaceOwnerId,
+                  plantSection: plantScope
+                });
+                const roleCell = activeRole.canManageTeam
+                  ? renderRoleSwitcher({
+                      currentRole: inv.role,
+                      targetType: "invite",
+                      inviteId: inv.id,
+                      memberEmail: inv.memberEmail || "",
+                      memberName: inv.memberDisplayName || inv.memberEmail || "",
+                      disabled: isUpdating
+                    })
+                  : statusPill(resolveRole(inv.role).label);
+                return `<tr ${isPinned ? 'style="background:var(--amber-soft);"' : ""}>
+                  <td>
+                    <strong>${escapeHtml(inv.memberEmail)}</strong>${isPinned ? ' <span class="pill pill-warn">Invite Link</span>' : ""}
+                    <div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                      <span class="plant-pill">${escapeHtml(plantScope === "ALL" ? "All Plants" : plantScope)}</span>
+                      ${inv.memberDisplayName ? `<span style="font-size:11px; color:var(--muted);">${escapeHtml(inv.memberDisplayName)}</span>` : ""}
+                    </div>
+                  </td>
+                  <td><code class="code-pill">${escapeHtml(code)}</code></td>
+                  <td>${roleCell}</td>
+                  <td>${escapeHtml(inv.emailDeliveryStatus || "Pending sign-in")}</td>
+                  <td class="action-cell">
+                    <button class="btn btn-sm" data-copy-invite-code="${escapeHtml(inv.id)}">Copy Code</button>
+                    <button class="btn btn-sm" data-copy-invite-link="${escapeHtml(inv.id)}">Copy Link</button>
+                    <button class="btn btn-sm" data-gmail-invite="${escapeHtml(inv.id)}">Open Gmail</button>
+                    ${
+                      activeRole.canManageTeam
+                        ? `<button class="btn btn-danger btn-sm" data-cancel-invite="${escapeHtml(inv.id)}">Cancel</button>`
+                        : ""
+                    }
+                  </td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody></table></div>`
+        : `<div class="empty-state">No pending team invitations yet — use the generator above to create an invite link or code for a specific plant.</div>`;
+
+      return `
+        <div class="card" id="pending-invites-card">
+          <div class="section-head">
+            <div>
+              <h3>Pending Invites (${pendingInvites.length})</h3>
+              <div style="font-size:12px; color:var(--muted);">Generate plant-specific invitation links/codes and track teammates awaiting sign-in.</div>
+            </div>
+            <span class="pill pill-neutral">${escapeHtml(formatPlantWorkspaceName(defaultPlant))}</span>
+          </div>
+          ${generatorHtml}
+          ${readyPassHtml}
+          ${tableHtml}
+        </div>
+      `;
+    })()}
   `;
 }
 

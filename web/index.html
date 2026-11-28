@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=20261128c" />
 </head>
 <body>
   <div id="auth-screen" class="auth-shell">
@@ -56,11 +56,38 @@
 
     <div class="main-area">
       <header class="topbar">
-        <div class="topbar-title">
-          <h2 id="page-title">Plant Summary</h2>
-          <p id="page-subtitle">Real-time All Plants operations synced with Android</p>
+        <div class="topbar-main-row">
+          <div class="topbar-title">
+            <div class="topbar-title-row">
+              <h2 id="page-title">Plant Summary</h2>
+              <span id="header-workspace-badge" class="header-ws-badge">Personal Workspace • Admin</span>
+            </div>
+            <p id="page-subtitle">Real-time All Plants operations synced with Android</p>
+          </div>
+          <div class="topbar-actions" id="topbar-actions"></div>
         </div>
-        <div class="topbar-actions" id="topbar-actions"></div>
+
+        <div class="topbar-nav-bar no-print" id="topbar-nav-bar">
+          <div class="topbar-control-group">
+            <label for="topbar-workspace-select">Active Workspace</label>
+            <div class="topbar-ws-switch-wrap">
+              <select id="topbar-workspace-select" class="topbar-select" aria-label="Switch active workspace"></select>
+              <button type="button" id="topbar-quick-toggle-ws-btn" class="ws-quick-toggle-btn hidden" title="Quickly switch between Shared Workspace and Own Workspace"></button>
+            </div>
+          </div>
+          <div class="topbar-control-group">
+            <label for="topbar-plant-select">Plant View</label>
+            <select id="topbar-plant-select" class="topbar-select" aria-label="Switch plant section"></select>
+          </div>
+          <div id="topbar-sync-status" class="sync-status-chip connecting" role="status" aria-live="polite">
+            <span class="sync-dot"></span>
+            <div class="sync-status-text">
+              <strong id="topbar-sync-label">Connecting...</strong>
+              <span id="topbar-sync-detail">Initializing live Firestore sync</span>
+            </div>
+            <button type="button" id="topbar-refresh-sync-btn" class="sync-refresh-btn" title="Refresh live Firestore sync" aria-label="Refresh live sync">↻</button>
+          </div>
+        </div>
       </header>
 
       <main class="content">
@@ -73,6 +100,6 @@
   <div id="modal-root" class="modal-backdrop hidden"></div>
   <div id="toast" class="toast hidden"></div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=20261128c"></script>
 </body>
 </html>

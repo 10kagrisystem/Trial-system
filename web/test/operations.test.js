@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  FIREBASE_CONFIG,
   FIRESTORE_DATABASE_ID,
   HOSTED_WEB_URL,
+  TOTAL_WORKSPACE_COLLECTIONS,
   WORKSPACE_ROLE_OPTIONS,
   availableDailyLogSections,
   availablePlantSections,
+  getWorkspaceSyncErrorSummary,
+  readExplicitWorkspaceChoice,
   buildAiPlantContextSnapshot,
   buildBatchCreatePayload,
   buildBomCreatePayload,
@@ -38,16 +42,23 @@ import {
   buildSkuCreatePayload,
   buildSkuUpdatePayload,
   buildWebInviteLink,
+  buildWorkspaceInviteCode,
   buildWorkspaceInvitePayload,
   computeDailyLogFingerprint,
   computeDailyLogs,
+  computeHeaderSyncStatus,
   computeKpis,
   computeRawMaterialForecasts,
   computeSkuSummaries,
   displayProductNameForSection,
+  extractPlantFromWorkspaceName,
+  findMatchingInviteByCodeOrLink,
   formatBags,
   formatKg,
+  formatPlantWorkspaceName,
+  generatePendingInvitePass,
   missingCatalogEntities,
+  normalizePlantSectionTarget,
   orderedSectionsForNames,
   parseBulkBatchRows,
   parseInviteQueryParams,
@@ -611,6 +622,148 @@ test("daily log auto-save payloads, fingerprint, AI context builder, and workspa
   assert.equal(pendingRes.targetWorkspaceId, "uid_me");
   assert.equal(pendingRes.pinnedPendingInvite?.id, "inv_pending");
   assert.equal(pendingRes.linkedOwnerPendingJoin, true);
+});
+
+test("FIREBASE_CONFIG defines non-empty appId and workspace persistence ignores stale personal-UID fallback", () => {
+  assert.ok(FIREBASE_CONFIG.appId && FIREBASE_CONFIG.appId.startsWith("1:"));
+
+  // Stale legacy key equal to personalUid should NOT block auto-switching to a shared workspace
+  const legacyPersonal = readExplicitWorkspaceChoice({
+    explicitValue: "",
+    legacyValue: "uid_me",
+    personalUid: "uid_me"
+  });
+  assert.equal(legacyPersonal.savedWorkspaceId, "");
+  assert.equal(legacyPersonal.hasExplicitChoice, false);
+
+  // Legacy shared workspace ID should still be preserved
+  const legacyShared = readExplicitWorkspaceChoice({
+    explicitValue: "",
+    legacyValue: "owner_shared",
+    personalUid: "uid_me"
+  });
+  assert.equal(legacyShared.savedWorkspaceId, "owner_shared");
+  assert.equal(legacyShared.hasExplicitChoice, true);
+
+  // Explicit personal choice overrides legacy
+  const explicitPersonal = readExplicitWorkspaceChoice({
+    explicitValue: "uid_me",
+    legacyValue: "owner_shared",
+    personalUid: "uid_me"
+  });
+  assert.equal(explicitPersonal.savedWorkspaceId, "uid_me");
+  assert.equal(explicitPersonal.hasExplicitChoice, true);
+
+  // Sync error summary combines multiple errors without masking
+  const summary = getWorkspaceSyncErrorSummary({
+    inviteError: "Invites blocked",
+    membershipError: "Member missing",
+    collectionErrors: { team_members: "Denied", daily_logs: "" }
+  });
+  assert.match(summary, /Invites: Invites blocked/);
+  assert.match(summary, /Membership: Member missing/);
+  assert.match(summary, /team_members: Denied/);
+  assert.doesNotMatch(summary, /daily_logs/);
+  assert.equal(getWorkspaceSyncErrorSummary({ collectionErrors: {} }), "");
+});
+
+test("computeHeaderSyncStatus reports offline, warn, connecting, and live states cleanly", () => {
+  const offline = computeHeaderSyncStatus({
+    workspaceSync: { lastSyncTime: "10:15:00" },
+    hydratedCollectionsCount: TOTAL_WORKSPACE_COLLECTIONS,
+    isOnline: false,
+    isSharedWorkspace: true
+  });
+  assert.equal(offline.level, "offline");
+  assert.equal(offline.label, "Offline");
+  assert.match(offline.detail, /10:15:00/);
+
+  const warn = computeHeaderSyncStatus({
+    workspaceSync: { collectionErrors: { orders: "Missing or insufficient permissions" } },
+    hydratedCollectionsCount: TOTAL_WORKSPACE_COLLECTIONS,
+    isOnline: true,
+    isSharedWorkspace: true
+  });
+  assert.equal(warn.level, "warn");
+  assert.equal(warn.label, "Sync Warning");
+  assert.match(warn.detail, /orders: Missing or insufficient permissions/);
+
+  const connecting = computeHeaderSyncStatus({
+    workspaceSync: { collectionErrors: {} },
+    hydratedCollectionsCount: 5,
+    totalCollectionsCount: TOTAL_WORKSPACE_COLLECTIONS,
+    isOnline: true,
+    isSharedWorkspace: true
+  });
+  assert.equal(connecting.level, "connecting");
+  assert.equal(connecting.label, `Syncing (5/${TOTAL_WORKSPACE_COLLECTIONS})`);
+  assert.match(connecting.detail, /shared workspace/i);
+
+  const live = computeHeaderSyncStatus({
+    workspaceSync: { collectionErrors: {}, lastSyncTime: "10:20:05" },
+    hydratedCollectionsCount: TOTAL_WORKSPACE_COLLECTIONS,
+    totalCollectionsCount: TOTAL_WORKSPACE_COLLECTIONS,
+    isOnline: true,
+    isSharedWorkspace: false
+  });
+  assert.equal(live.level, "live");
+  assert.equal(live.label, "Synced Live");
+  assert.equal(live.detail, "Updated 10:20:05");
+});
+
+test("plant-scoped pending invite generator creates deterministic codes, links, and matches codes/links cleanly", async () => {
+  assert.equal(normalizePlantSectionTarget("san roque"), "SAN ROQUE");
+  assert.equal(normalizePlantSectionTarget("unknown"), "ALL");
+  assert.equal(formatPlantWorkspaceName("ALL"), "Bulacan Plant");
+  assert.equal(formatPlantWorkspaceName("SAN ROQUE"), "Bulacan Plant • SAN ROQUE");
+  assert.equal(extractPlantFromWorkspaceName("Bulacan Plant • LA UNION QUAIL FEEDS"), "LA UNION QUAIL FEEDS");
+  assert.equal(extractPlantFromWorkspaceName("Bulacan Plant"), "ALL");
+
+  const pass = await generatePendingInvitePass({
+    ownerId: "owner_42",
+    ownerEmail: "boss@10kfeeds.ph",
+    inviterEmail: "boss@10kfeeds.ph",
+    memberEmail: " Tech.Lead@Gmail.com ",
+    memberDisplayName: "Tech Lead",
+    plantSection: "SAN ROQUE",
+    role: "Operator",
+    baseUrl: HOSTED_WEB_URL,
+    timestampValue: "SERVER_TS"
+  });
+
+  assert.equal(pass.workspaceName, "Bulacan Plant • SAN ROQUE");
+  assert.equal(pass.plantSection, "SAN ROQUE");
+  assert.equal(pass.memberEmail, "tech.lead@gmail.com");
+  assert.match(pass.inviteCode, /^10K-SRQ-[0-9A-F]{6}$/);
+  assert.equal(pass.firestorePayload.workspaceName, "Bulacan Plant • SAN ROQUE");
+  assert.equal(pass.firestorePayload.status, "Pending");
+
+  const parsed = parseInviteQueryParams(new URL(pass.inviteLink).search);
+  assert.equal(parsed.inviteId, pass.inviteId);
+  assert.equal(parsed.plant, "SAN ROQUE");
+  assert.equal(parsed.inviteCode, pass.inviteCode);
+  assert.equal(parsed.role, "Operator");
+
+  const storedInvite = {
+    id: pass.inviteId,
+    workspaceOwnerId: "owner_42",
+    workspaceName: pass.workspaceName,
+    role: "Operator",
+    status: "Pending"
+  };
+
+  const byCode = findMatchingInviteByCodeOrLink([storedInvite], pass.inviteCode);
+  assert.equal(byCode?.invite.id, pass.inviteId);
+  assert.equal(byCode?.plantSection, "SAN ROQUE");
+
+  const byLink = findMatchingInviteByCodeOrLink([storedInvite], pass.inviteLink);
+  assert.equal(byLink?.invite.id, pass.inviteId);
+  assert.equal(byLink?.plantSection, "SAN ROQUE");
+
+  const byId = findMatchingInviteByCodeOrLink([storedInvite], pass.inviteId);
+  assert.equal(byId?.invite.id, pass.inviteId);
+
+  assert.equal(findMatchingInviteByCodeOrLink([storedInvite], "10K-SRQ-000000"), null);
 });
 
 

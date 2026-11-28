@@ -1244,8 +1244,11 @@ export function openInviteMemberModal(actions) {
         </div>
         <div class="form-row-2">
           <div class="form-field">
-            <label>Name / Position (optional)</label>
-            <input name="displayName" placeholder="e.g., Shift Supervisor" />
+            <label>Plant Workspace Scope</label>
+            <select name="plantSection">
+              <option value="ALL">All Plants (Bulacan Plant)</option>
+              ${PLANT_SECTIONS.map((sec) => `<option value="${escapeAttr(sec)}">${escapeAttr(sec)}</option>`).join("")}
+            </select>
           </div>
           <div class="form-field">
             <label>Role</label>
@@ -1256,13 +1259,19 @@ export function openInviteMemberModal(actions) {
             </select>
           </div>
         </div>
-        <div class="form-field">
-          <label>Personal Note for Gmail (optional)</label>
-          <input name="customNote" placeholder="e.g., Join before morning shift" />
+        <div class="form-row-2">
+          <div class="form-field">
+            <label>Name / Position (optional)</label>
+            <input name="displayName" placeholder="e.g., Shift Supervisor" />
+          </div>
+          <div class="form-field">
+            <label>Personal Note for Gmail (optional)</label>
+            <input name="customNote" placeholder="e.g., Join before morning shift" />
+          </div>
         </div>
         <div style="display:flex; gap:10px; flex-wrap:wrap;">
           <button type="submit" data-mode="gmail" class="btn btn-primary">Send to Google + Open Gmail</button>
-          <button type="submit" data-mode="google" class="btn">Send to Google Only</button>
+          <button type="submit" data-mode="google" class="btn">Generate Code / Send Only</button>
         </div>
       </form>
     `,
@@ -1279,6 +1288,7 @@ export function openInviteMemberModal(actions) {
         await actions.sendInvite({
           email: form.email.value,
           displayName: form.displayName.value,
+          plantSection: form.plantSection.value,
           role: form.role.value,
           customNote: form.customNote.value,
           openGmail: chosenMode === "gmail"
